@@ -1,0 +1,13 @@
+---
+description: Author an initial HarnessKG kg_spec.json from train.jsonl (Listing D.2)
+argument-hint: "<dataset> <n_train> [executor_model]"
+---
+Load `/skill:harnesskg-builder`.
+
+You are building a hyper-knowledge-graph guide that will be injected as the ONLY memory a weaker classifier model (${3:-frozen-executor}) gets when it labels unseen $1 items.
+
+Working directory holds:
+- `train.jsonl`: $2 labelled training items, one JSON per line: `{"index", "text", "label"}`.
+- `labels.txt`: label inventory and task notes.
+
+Read ALL of `train.jsonl`. Then author `kg_spec.json` following the schema and design rules in your skill instructions. Give each label discriminative cues, add a `distinguish` rule for each confusable pair, and choose a coverage-preserving set of exemplar indices. Ground every cue in the training text. Write ONLY `kg_spec.json`.
