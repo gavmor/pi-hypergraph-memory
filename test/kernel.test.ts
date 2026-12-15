@@ -711,6 +711,25 @@ describe("search", () => {
     expect(c.executorCalls).toBe(40);
   });
 
+  test("smoke recipe budget: 3|V| cannot promote a mutation, 4|V| can (2 seeds + 3 screens + 1 climb)", async () => {
+    const small = val.slice(0, 20); // kappa = 10: screens cost 10, a climb after the screen costs 10
+    const builder: BuilderFn = async (req) => {
+      if (req.operator === "build") return [{ ...SPEC, rules: [`d${req.directiveIndex}`] }];
+      const p = req.parentSpec!;
+      return [withMagic(p), { ...p, rules: ["x"] }, { ...p, rules: ["y"] }];
+    };
+    const at = (m: number) =>
+      run(builder, {
+        validationRecords: small,
+        config: { executorMaxRetries: 0, crossoverProb: 0, budgetMultiplier: m },
+      });
+    const three = await at(3);
+    expect(three.winner.lineage.operator).toBe("build");
+    const four = await at(4);
+    expect(four.winner.lineage.operator).toBe("mutate");
+    expect(four.spentEvaluations).toBe(80);
+  });
+
   test("maxBuilderCalls caps builder invocations", async () => {
     let calls = 0;
     const builder: BuilderFn = async (req) => {

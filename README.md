@@ -64,7 +64,7 @@ Relative paths resolve against the config file.
 
 `scoring` is `exact` (one label), `set` (exact label set), or `f1` (atomic-label F1, multi-label). `search.config` overrides any `DEFAULTS` constant for ablations (e.g. `{"budgetMultiplier": 4}`). The search budget is `budgetMultiplier × |V|` executor calls; `maxBuilderCalls` caps builder turns (builder tokens dominate cost) and `maxStaleGenerations` (default 3) ends a search whose builder only repeats itself.
 
-For a first smoke run use a small validation slice (10–20 items) with `"search": {"config": {"budgetMultiplier": 3}, "maxBuilderCalls": 4}` to check prompt formatting, `kg_spec.json` parse rate, and F0 failure-pack grounding before running a full split.
+For a first smoke run use a small validation slice (10–20 items) with `"search": {"config": {"budgetMultiplier": 5}, "maxBuilderCalls": 4}` to check prompt formatting, `kg_spec.json` parse rate, and F0 failure-pack grounding before running a full split. The multiplier matters: two seed builds cost `2|V|`, every proposal in a generation is screened (`|F0|` calls each, `|F0| = |V|/2` on small slices) before the best one climbs `V_sel`, so 3 proposals plus one promotion need `4|V|`. With 3 a mutation cannot promote; 5 leaves room for a second generation.
 
 Data files are JSONL: `{"index"?, "text", "label"}` (`label` may be a string array). `labels.txt` has one label per line (`#` comments allowed). The run writes `kg_spec.json`, `graph.json`, `search_result.json` to `outDir`.
 
