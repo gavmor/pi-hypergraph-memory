@@ -53,6 +53,8 @@ export interface PiCliBuilderOptions {
   executorModel: string;
   builderModel?: string | undefined;
   taskFamily?: "discriminative" | "generative" | "lawbench" | undefined;
+  /** pi --thinking level for builder turns; authoring turns are slow, and lower levels cut minutes per turn. */
+  thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | undefined;
   timeoutMs?: number | undefined;
 }
 
@@ -127,6 +129,7 @@ export function createPiCliBuilder(pi: ExtensionAPI, o: PiCliBuilderOptions): Bu
       "--tools",
       "read,write",
       ...(o.builderModel ? ["--model", o.builderModel] : []),
+      ...(o.thinking ? ["--thinking", o.thinking] : []),
       prompt,
     ];
     const res = await pi.exec("pi", args, {
@@ -134,6 +137,15 @@ export function createPiCliBuilder(pi: ExtensionAPI, o: PiCliBuilderOptions): Bu
       timeout: o.timeoutMs ?? 20 * 60_000,
       ...(req.signal ? { signal: req.signal } : {}),
     });
+    if (/No API key found/i.test(res.stderr + res.stdout)) {
+      // pi.exec children inherit the environment of the process running this extension, not a login shell's.
+      throw Object.assign(
+        new Error(
+          `builder subprocess has no API key${o.builderModel ? ` for ${o.builderModel}` : ""}. Export the provider key in the environment of the process that runs /hkg-evolve, or store it once with pi's /login.`,
+        ),
+        { fatal: true },
+      );
+    }
     if (res.code !== 0)
       throw new Error(`builder turn failed (exit ${res.code}): ${res.stderr.slice(-400)}`);
 

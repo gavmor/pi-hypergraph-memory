@@ -14,4 +14,4 @@ Working directory holds:
 
 Emphasis for this build: ${4:-balanced coverage of every label}.
 
-Read ALL of `train.jsonl`. Then author `kg_spec.json` following the schema and design rules in your skill instructions. Give each label discriminative cues, add a `distinguish` rule for each confusable pair, and choose a coverage-preserving set of exemplar indices. Ground every cue in the training text. Write ONLY `kg_spec.json`.
+Read ALL of `train.jsonl`. Then author `kg_spec.json` following the schema and design rules in your skill instructions. Give each label discriminative cues, add a `distinguish` rule for each confusable pair, and choose a coverage-preserving set of exemplar indices. Ground every cue in the training text. Stay within the hard caps in your schema reference (at most 12 cues and 8 `distinguish` rules per label, at most 12 global `rules`); anything over a cap is silently dropped. Write ONLY `kg_spec.json`.

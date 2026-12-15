@@ -699,8 +699,12 @@ describe("search", () => {
       },
     );
     const d = result.diagnostics;
-    expect(d.executor).toEqual({ calls: 80, parsed: 80, repaired: 80 });
-    expect(d.builder).toEqual({ calls: 2, proposed: 2, duplicates: 0 });
+    expect(d.executor).toEqual({ calls: 80, parsed: 80, repaired: 80, unparsedSamples: [] });
+    expect(d.builder).toMatchObject({ calls: 2, proposed: 2, duplicates: 0 });
+    expect(d.builder.turns.map((t) => [t.operator, t.returned])).toEqual([
+      ["build", 1],
+      ["build", 1],
+    ]);
     expect(d.traversal.scored).toBe(80);
     expect(d.traversal.fired).toBeGreaterThan(0); // SPEC density 2/3 clears the 0.5 gate
     const c = d.candidates[0]!;
@@ -728,6 +732,76 @@ describe("search", () => {
     const four = await at(4);
     expect(four.winner.lineage.operator).toBe("mutate");
     expect(four.spentEvaluations).toBe(80);
+  });
+
+  test("executor calls run concurrently up to the limit and never overshoot the budget", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const slow: ExecutorFn = async (prompt, o) => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      for (let i = 0; i < 5; i++) await Promise.resolve(); // yield so queued calls can start; no wall clock
+      inFlight--;
+      return executor(prompt, o);
+    };
+    // budget 1.5*40 = 60: seed 1 (40) fits, seed 2 can only get 20 of its 40 items
+    const result = await run(
+      async (req) =>
+        req.operator === "build" ? [{ ...SPEC, rules: [`d${req.directiveIndex}`] }] : [],
+      {
+        executor: slow,
+        executorConcurrency: 6,
+        config: { executorMaxRetries: 0, budgetMultiplier: 1.5 },
+      },
+    );
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(6);
+    expect(result.spentEvaluations).toBe(60);
+    expect(result.diagnostics.executor.calls).toBe(60);
+  });
+
+  test("diagnostics keep samples of replies that could not be parsed", async () => {
+    const mute: ExecutorFn = async () => "I cannot classify this.";
+    const result = await run(
+      async (req) =>
+        req.operator === "build" ? [{ ...SPEC, rules: [`d${req.directiveIndex}`] }] : [],
+      {
+        executor: mute,
+        maxBuilderCalls: 2,
+        config: { executorMaxRetries: 0, budgetMultiplier: 2 },
+      },
+    );
+    expect(result.diagnostics.executor.parsed).toBe(0);
+    expect(result.diagnostics.executor.unparsedSamples).toEqual(
+      Array(3).fill("I cannot classify this."),
+    );
+  });
+
+  test("a fatal builder error (e.g. missing credentials) stops the search instead of being skipped", async () => {
+    let calls = 0;
+    const builder: BuilderFn = async () => {
+      calls++;
+      throw Object.assign(new Error("builder subprocess has no API key"), { fatal: true });
+    };
+    await expect(run(builder)).rejects.toThrow(/no API key/);
+    expect(calls).toBe(1);
+  });
+
+  test("a failing builder turn costs a generation, not the search; progress carries a diagnostics snapshot", async () => {
+    const events: Array<{ message: string; calls: number }> = [];
+    const builder: BuilderFn = async (req) => {
+      if (req.operator === "build") return [{ ...SPEC, rules: [`d${req.directiveIndex}`] }];
+      throw new Error("pi exited 1");
+    };
+    const result = await run(builder, {
+      onProgress: (p) => events.push({ message: p.message, calls: p.diagnostics!.executor.calls }),
+    });
+    const failed = result.diagnostics.builder.turns.filter((t) => t.error);
+    expect(failed.length).toBeGreaterThan(0);
+    expect(failed[0]).toMatchObject({ operator: "mutate", returned: 0, error: "pi exited 1" });
+    expect(result.winner.lineage.operator).toBe("build");
+    expect(events.some((e) => e.message.startsWith("builder mutate failed"))).toBe(true);
+    expect(events.at(-1)!.calls).toBeGreaterThanOrEqual(80);
   });
 
   test("maxBuilderCalls caps builder invocations", async () => {

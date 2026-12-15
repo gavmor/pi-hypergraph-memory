@@ -1,3 +1,4 @@
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
@@ -47,6 +48,7 @@ interface EvolveConfig {
   dataset?: string;
   executorModel: string; // "provider/model-id": frozen executor scoring candidates
   builderModel?: string; // pi --model pattern for headless builder turns
+  builderThinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh"; // pi --thinking for builder turns
   taskFamily?: "discriminative" | "generative" | "lawbench";
   search?: {
     seed?: number;
@@ -59,6 +61,8 @@ interface EvolveConfig {
     config?: Partial<HarnessConfig>;
     /** Hard cap on builder turns; set small for a first smoke run. */
     maxBuilderCalls?: number;
+    /** Parallel executor calls per candidate evaluation. Default 4. */
+    executorConcurrency?: number;
     maxStaleGenerations?: number;
   };
 }
@@ -281,6 +285,7 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
       ]);
       // Builders run with filesystem tools, so their workspace must not sit next to val/test files.
       const workRoot = cfg.workDir ? abs(cfg.workDir) : await mkdtemp(join(tmpdir(), "hkg-work-"));
+      mkdirSync(outDir, { recursive: true });
       const s = cfg.search ?? {};
       const result = await runEvolutionarySearch({
         trainRecords: train,
@@ -292,6 +297,9 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
         ...(s.labelFieldName ? { labelFieldName: s.labelFieldName } : {}),
         ...(s.config ? { config: s.config } : {}),
         ...(s.maxBuilderCalls !== undefined ? { maxBuilderCalls: s.maxBuilderCalls } : {}),
+        ...(s.executorConcurrency !== undefined
+          ? { executorConcurrency: s.executorConcurrency }
+          : {}),
         ...(s.maxStaleGenerations !== undefined
           ? { maxStaleGenerations: s.maxStaleGenerations }
           : {}),
@@ -304,8 +312,21 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
           executorModel: cfg.executorModel,
           builderModel: cfg.builderModel,
           taskFamily: cfg.taskFamily,
+          thinking: cfg.builderThinking,
         }),
-        onProgress: (p) => status(`HKG gen ${p.generation} ${p.spent}/${p.budget}: ${p.message}`),
+        onProgress: (p) => {
+          status(`HKG gen ${p.generation} ${p.spent}/${p.budget}: ${p.message}`);
+          // Print mode shows no status line, and a killed run writes no result: keep an on-disk trail.
+          const { diagnostics, ...event } = p;
+          const line = JSON.stringify({ t: new Date().toISOString(), ...event });
+          appendFileSync(resolve(outDir, "progress.jsonl"), `${line}\n`);
+          if (diagnostics)
+            writeFileSync(
+              resolve(outDir, "diagnostics.partial.json"),
+              JSON.stringify(diagnostics, null, 2),
+            );
+          if (!ctx.hasUI) process.stderr.write(`[hkg] ${line}\n`);
+        },
       });
 
       const { winner } = result;

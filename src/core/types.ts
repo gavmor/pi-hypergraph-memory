@@ -178,6 +178,10 @@ export interface FailurePack {
 }
 
 export type BuilderOperator = "build" | "mutate" | "compress";
+/**
+ * A builder that throws skips that generation and the search continues. Throw an error with
+ * `fatal: true` (e.g. missing credentials) to stop the search instead, since retrying cannot help.
+ */
 export type BuilderFn = (req: {
   operator: BuilderOperator;
   directiveIndex?: number;
@@ -229,9 +233,18 @@ export interface CandidateDiagnostics {
   traversalFired: number;
 }
 
+export interface BuilderTurn {
+  operator: BuilderOperator;
+  ms: number;
+  /** Specs the turn returned; 0 when it failed (see error). */
+  returned: number;
+  error?: string;
+}
+
 export interface EvolutionDiagnostics {
-  builder: { calls: number; proposed: number; duplicates: number };
-  executor: { calls: number; parsed: number; repaired: number };
+  builder: { calls: number; proposed: number; duplicates: number; turns: BuilderTurn[] };
+  /** unparsedSamples: the first few raw replies (truncated) from which no final_answer could be recovered. */
+  executor: { calls: number; parsed: number; repaired: number; unparsedSamples: string[] };
   traversal: { scored: number; fired: number };
   candidates: CandidateDiagnostics[];
 }

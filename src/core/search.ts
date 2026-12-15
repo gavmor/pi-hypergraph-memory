@@ -2,6 +2,7 @@ import { uniformFloat64 } from "pure-rand/distribution/uniformFloat64";
 import { uniformInt } from "pure-rand/distribution/uniformInt";
 import { xoroshiro128plus } from "pure-rand/generator/xoroshiro128plus";
 import type { RandomGenerator } from "pure-rand/types/RandomGenerator";
+import pLimit from "p-limit";
 import * as R from "remeda";
 import { addOnlineExample, compileSpec, computeConfusionDensity } from "./compiler.js";
 import { crossoverSpecs, selectLeastOverlappingPair } from "./crossover.js";
@@ -18,8 +19,10 @@ import { createRetrievalIndex, type RetrievalIndex } from "./retriever.js";
 import {
   resolveConfig,
   type BuilderFn,
+  type BuilderTurn,
   type CandidateDiagnostics,
   type EvaluatedCandidate,
+  type EvolutionDiagnostics,
   type EvolutionResult,
   type ExecutorFn,
   type FailurePack,
@@ -180,6 +183,8 @@ export interface SearchProgress {
   budget: number;
   generation: number;
   message: string;
+  /** Snapshot of everything measured so far, so a killed run still leaves evidence. */
+  diagnostics?: EvolutionDiagnostics;
 }
 
 export interface SearchOptions {
@@ -201,6 +206,8 @@ export interface SearchOptions {
   maxStaleGenerations?: number;
   /** Hard cap on builder invocations (builder tokens dominate cost); unlimited when omitted. */
   maxBuilderCalls?: number;
+  /** Parallel executor calls per candidate evaluation. Default 4. */
+  executorConcurrency?: number;
 }
 
 export async function runEvolutionarySearch(opts: SearchOptions): Promise<EvolutionResult> {
@@ -224,18 +231,53 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
   const trainIndices = new Set(opts.trainRecords.map((r) => r.index));
   const candDiag = new Map<string, CandidateDiagnostics>();
   const builderStats = { proposed: 0, duplicates: 0 };
-  const executorStats = { calls: 0, parsed: 0, repaired: 0 };
+  const builderTurns: BuilderTurn[] = [];
+  const limit = pLimit(Math.max(1, opts.executorConcurrency ?? 4));
+  const executorStats = { calls: 0, parsed: 0, repaired: 0, unparsedSamples: [] as string[] };
   const traversalStats = { scored: 0, fired: 0 };
   const builderAvailable = () => builderCalls < maxBuilderCalls;
-  const callBuilder: BuilderFn = (req) => {
-    builderCalls++;
-    return opts.builder({ ...req, signal: opts.signal });
-  };
-
   let spent = 0;
   let gen = 0;
-  const progress = (message: string) =>
-    opts.onProgress?.({ spent, budget, generation: gen, message });
+
+  const snapshotDiagnostics = (): EvolutionDiagnostics => ({
+    builder: { calls: builderCalls, ...builderStats, turns: [...builderTurns] },
+    executor: { ...executorStats, unparsedSamples: [...executorStats.unparsedSamples] },
+    traversal: { ...traversalStats },
+    candidates: [...candDiag.values()].map((c) => ({ ...c })),
+  });
+  const progress = (message: string) => {
+    if (opts.onProgress) {
+      opts.onProgress({
+        spent,
+        budget,
+        generation: gen,
+        message,
+        diagnostics: snapshotDiagnostics(),
+      });
+    }
+  };
+
+  // A failed builder turn (timeout, bad exit, no output) costs that generation, not the whole search.
+  const callBuilder: BuilderFn = async (req) => {
+    builderCalls++;
+    progress(`builder ${req.operator} started`);
+    const t0 = Date.now();
+    try {
+      const specs = await opts.builder({ ...req, signal: opts.signal });
+      builderTurns.push({ operator: req.operator, ms: Date.now() - t0, returned: specs.length });
+      progress(
+        `builder ${req.operator} returned ${specs.length} spec(s) in ${Math.round((Date.now() - t0) / 1000)}s`,
+      );
+      return specs;
+    } catch (e) {
+      const fatal = typeof e === "object" && e !== null && "fatal" in e && e.fatal === true;
+      if (opts.signal?.aborted || fatal) throw e;
+      const error = e instanceof Error ? e.message : String(e);
+      builderTurns.push({ operator: req.operator, ms: Date.now() - t0, returned: 0, error });
+      progress(`builder ${req.operator} failed: ${error}`);
+      return [];
+    }
+  };
   const evalCache = new Map<string, Map<number, ItemEval>>();
   const indexCache = new Map<string, RetrievalIndex>();
   const allCands = new Map<string, EvaluatedCandidate>();
@@ -295,58 +337,73 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
       indexCache.get(cand.specHash) ?? createRetrievalIndex(cand.graph, opts.retrievalScorer);
     indexCache.set(cand.specHash, index);
 
-    for (const item of items) {
-      if (map.has(item.index)) continue;
-      if (spent >= budget) return false;
-      const rendered = retrieveAndRender(cand.graph, item.text, {
-        mode: opts.mode,
-        scorer: opts.retrievalScorer,
-        config: cfg,
-        index,
-        goldLabels: normalizeLabelValue(item.label),
-        labelFieldName: opts.labelFieldName,
-      });
-      const raw = await callExecutorWithRetry(
-        opts.executor,
-        formatExecutorPrompt(rendered.context, item.text),
-        {
-          temperature: cfg.executorTemperature,
-          maxTokens: cfg.executorMaxTokens,
-          timeoutMs: cfg.executorTimeoutMs,
-          maxRetries: cfg.executorMaxRetries,
-          signal: opts.signal,
-        },
-      );
-      const parsed = parseExecutorOutput(raw);
-      const diag = candDiag.get(cand.specHash)!;
-      diag.executorCalls++;
-      executorStats.calls++;
-      traversalStats.scored++;
-      if (parsed.parseOk) {
-        diag.parsed++;
-        executorStats.parsed++;
-      }
-      if (parsed.repaired) {
-        diag.repaired++;
-        executorStats.repaired++;
-      }
-      if (rendered.traversalUsed) {
-        diag.traversalFired++;
-        traversalStats.fired++;
-      }
-      map.set(item.index, {
-        score: opts.scorer(parsed.finalAnswer, item.label),
-        predicted: parsed.finalAnswer,
-        contextChars: rendered.charCount,
-        goldInContext: rendered.goldLabelInContext,
-      });
-      cand.evaluatedItemIds.add(item.index);
-      spent++;
-    }
+    const pending = items.filter((item) => !map.has(item.index));
+    // Reserve budget up front so concurrent calls can never overshoot it.
+    const run = pending.slice(0, Math.max(0, budget - spent));
+    let failed = false;
+    await Promise.all(
+      run.map((item) =>
+        limit(async () => {
+          if (failed) return;
+          opts.signal?.throwIfAborted();
+          try {
+            const rendered = retrieveAndRender(cand.graph, item.text, {
+              mode: opts.mode,
+              scorer: opts.retrievalScorer,
+              config: cfg,
+              index,
+              goldLabels: normalizeLabelValue(item.label),
+              labelFieldName: opts.labelFieldName,
+            });
+            const raw = await callExecutorWithRetry(
+              opts.executor,
+              formatExecutorPrompt(rendered.context, item.text),
+              {
+                temperature: cfg.executorTemperature,
+                maxTokens: cfg.executorMaxTokens,
+                timeoutMs: cfg.executorTimeoutMs,
+                maxRetries: cfg.executorMaxRetries,
+                signal: opts.signal,
+              },
+            );
+            const parsed = parseExecutorOutput(raw);
+            const diag = candDiag.get(cand.specHash)!;
+            diag.executorCalls++;
+            executorStats.calls++;
+            traversalStats.scored++;
+            if (parsed.parseOk) {
+              diag.parsed++;
+              executorStats.parsed++;
+            } else if (executorStats.unparsedSamples.length < 3) {
+              executorStats.unparsedSamples.push(raw.slice(0, 300));
+            }
+            if (parsed.repaired) {
+              diag.repaired++;
+              executorStats.repaired++;
+            }
+            if (rendered.traversalUsed) {
+              diag.traversalFired++;
+              traversalStats.fired++;
+            }
+            map.set(item.index, {
+              score: opts.scorer(parsed.finalAnswer, item.label),
+              predicted: parsed.finalAnswer,
+              contextChars: rendered.charCount,
+              goldInContext: rendered.goldLabelInContext,
+            });
+            cand.evaluatedItemIds.add(item.index);
+            spent++;
+          } catch (e) {
+            failed = true; // stop queued items; in-flight ones finish on their own
+            throw e;
+          }
+        }),
+      ),
+    );
     const vals = Array.from(map.values());
     cand.meanContextChars = vals.length ? R.sumBy(vals, (v) => v.contextChars) / vals.length : 0;
     cand.fullyEvaluated = allValIds.every((id) => map.has(id));
-    return true;
+    return run.length === pending.length;
   };
 
   const popMean = (): number => {
@@ -505,9 +562,15 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
           (p.isCompress && delta >= 0 && p.cand.meanContextChars < p.ref.meanContextChars)
         ) {
           screenDelta.set(p.cand.specHash, delta);
+          progress(
+            `screened ${p.cand.lineage.operator} ${p.cand.specHash.slice(0, 8)}: delta ${delta}, survives`,
+          );
           survivors.push({ cand: p.cand, ref: p.ref, delta });
         } else {
           rejected.add(p.cand.specHash);
+          progress(
+            `screened ${p.cand.lineage.operator} ${p.cand.specHash.slice(0, 8)}: delta ${delta}, rejected`,
+          );
         }
       }
 
@@ -593,12 +656,7 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
   const winner = rankByShrunk(full)[0]!;
   const wMap = evalCache.get(winner.specHash)!;
   return {
-    diagnostics: {
-      builder: { calls: builderCalls, ...builderStats },
-      executor: executorStats,
-      traversal: traversalStats,
-      candidates: [...candDiag.values()],
-    },
+    diagnostics: snapshotDiagnostics(),
     winner,
     winnerSelectionScore: computeShrunkMean(
       rankIds.map((id) => wMap.get(id)?.score ?? 0),
