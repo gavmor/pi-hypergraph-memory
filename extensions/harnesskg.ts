@@ -1,5 +1,6 @@
-import { dirname, resolve, sep } from "node:path";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
@@ -41,6 +42,8 @@ interface EvolveConfig {
   testPath?: string;
   labelsPath?: string;
   outDir: string;
+  /** Where headless builder turns are staged. Defaults to a fresh temp dir, away from the raw dataset and test splits. */
+  workDir?: string;
   dataset?: string;
   executorModel: string; // "provider/model-id": frozen executor scoring candidates
   builderModel?: string; // pi --model pattern for headless builder turns
@@ -276,6 +279,8 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
         readJsonl(abs(cfg.valPath)),
         cfg.labelsPath ? readLabels(abs(cfg.labelsPath)) : Promise.resolve(undefined),
       ]);
+      // Builders run with filesystem tools, so their workspace must not sit next to val/test files.
+      const workRoot = cfg.workDir ? abs(cfg.workDir) : await mkdtemp(join(tmpdir(), "hkg-work-"));
       const s = cfg.search ?? {};
       const result = await runEvolutionarySearch({
         trainRecords: train,
@@ -294,7 +299,7 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
         scorer: SCORERS[s.scoring ?? "exact"],
         executor: createExecutor(ctx, cfg.executorModel),
         builder: createPiCliBuilder(pi, {
-          workRoot: resolve(outDir, "work"),
+          workRoot,
           dataset: cfg.dataset ?? "dataset",
           executorModel: cfg.executorModel,
           builderModel: cfg.builderModel,
@@ -316,9 +321,16 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
         spentEvaluations: result.spentEvaluations,
         budget: result.budget,
         archive: result.archive.map((c) => ({ specHash: c.specHash, lineage: c.lineage })),
+        workRoot,
+        diagnostics: result.diagnostics,
       });
       ctx.ui.notify(
         `HarnessKG search ${ctl.signal.aborted ? "cancelled (best so far)" : "done"}: selection ${result.winnerSelectionScore.toFixed(3)} (raw ${result.winnerRawValScore.toFixed(3)}) in ${result.spentEvaluations}/${result.budget} calls -> ${resolve(outDir, "graph.json")}`,
+        "info",
+      );
+      const d = result.diagnostics;
+      ctx.ui.notify(
+        `HKG diagnostics: executor parsed ${d.executor.parsed}/${d.executor.calls} (${d.executor.repaired} repaired), traversal fired ${d.traversal.fired}/${d.traversal.scored}, builder ${d.builder.calls} calls / ${d.builder.proposed} specs (${d.builder.duplicates} duplicates); per-candidate detail and staged builder dirs (${workRoot}) in search_result.json`,
         "info",
       );
     } catch (e) {

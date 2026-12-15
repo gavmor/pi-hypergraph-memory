@@ -9,6 +9,7 @@ import {
   type KgSpec,
   type LabelSpecBlock,
   type LabelValue,
+  type SpecStats,
 } from "./types.js";
 
 export const normalizeText = (s: string): string => s.trim().replace(/\s+/g, " ");
@@ -152,6 +153,29 @@ export function normalizeSpec(
   );
 
   return { labels: Object.fromEntries(labelPairs), exemplars, rules };
+}
+
+export const describeSpec = (spec: KgSpec): SpecStats => ({
+  labels: Object.keys(spec.labels).length,
+  cues: R.sumBy(Object.values(spec.labels), (b) => b.cues.length),
+  distinguish: R.sumBy(Object.values(spec.labels), (b) => b.distinguish.length),
+  exemplars: spec.exemplars.length,
+  rules: spec.rules.length,
+});
+
+/** Entry counts of builder output as parsed leniently, before any filtering, capping, or dedupe. */
+export function describeRawSpec(raw: unknown): SpecStats {
+  const parsed = RawSpecSchema.catch({ labels: [], exemplars: [], rules: [] }).parse(raw);
+  const blocks = parsed.labels.map(([, b]) =>
+    RawBlockSchema.catch({ cues: [], distinguish: [] }).parse(b),
+  );
+  return {
+    labels: parsed.labels.length,
+    cues: R.sumBy(blocks, (b) => b.cues.length),
+    distinguish: R.sumBy(blocks, (b) => b.distinguish.length),
+    exemplars: parsed.exemplars.length,
+    rules: parsed.rules.length,
+  };
 }
 
 export const hashSpec = (spec: KgSpec): string =>

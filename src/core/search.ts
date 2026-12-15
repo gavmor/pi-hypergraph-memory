@@ -3,15 +3,22 @@ import { uniformInt } from "pure-rand/distribution/uniformInt";
 import { xoroshiro128plus } from "pure-rand/generator/xoroshiro128plus";
 import type { RandomGenerator } from "pure-rand/types/RandomGenerator";
 import * as R from "remeda";
-import { addOnlineExample, compileSpec } from "./compiler.js";
+import { addOnlineExample, compileSpec, computeConfusionDensity } from "./compiler.js";
 import { crossoverSpecs, selectLeastOverlappingPair } from "./crossover.js";
 import { callExecutorWithRetry, formatExecutorPrompt, parseExecutorOutput } from "./executor.js";
-import { hashSpec, normalizeLabelValue, normalizeSpec } from "./normalize.js";
+import {
+  describeRawSpec,
+  describeSpec,
+  hashSpec,
+  normalizeLabelValue,
+  normalizeSpec,
+} from "./normalize.js";
 import { retrieveAndRender } from "./renderer.js";
 import { createRetrievalIndex, type RetrievalIndex } from "./retriever.js";
 import {
   resolveConfig,
   type BuilderFn,
+  type CandidateDiagnostics,
   type EvaluatedCandidate,
   type EvolutionResult,
   type ExecutorFn,
@@ -214,6 +221,11 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
   const maxStale = opts.maxStaleGenerations ?? 3;
   const maxBuilderCalls = opts.maxBuilderCalls ?? Infinity;
   let builderCalls = 0;
+  const trainIndices = new Set(opts.trainRecords.map((r) => r.index));
+  const candDiag = new Map<string, CandidateDiagnostics>();
+  const builderStats = { proposed: 0, duplicates: 0 };
+  const executorStats = { calls: 0, parsed: 0, repaired: 0 };
+  const traversalStats = { scored: 0, fired: 0 };
   const builderAvailable = () => builderCalls < maxBuilderCalls;
   const callBuilder: BuilderFn = (req) => {
     builderCalls++;
@@ -235,9 +247,13 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
     rawSpec: KgSpec,
     lineage: EvaluatedCandidate["lineage"],
   ): EvaluatedCandidate | null => {
+    builderStats.proposed++;
     const spec = normalizeSpec(rawSpec, { closedLabels: opts.closedLabels, config: cfg });
     const specHash = hashSpec(spec);
-    if (allCands.has(specHash)) return null;
+    if (allCands.has(specHash)) {
+      builderStats.duplicates++;
+      return null;
+    }
 
     const cand: EvaluatedCandidate = {
       specHash,
@@ -253,6 +269,19 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
       meanContextChars: 0,
     };
     allCands.set(specHash, cand);
+    candDiag.set(specHash, {
+      specHash,
+      operator: lineage.operator,
+      generation: lineage.generation,
+      raw: describeRawSpec(rawSpec),
+      normalized: describeSpec(spec),
+      compiledExemplars: spec.exemplars.filter((i) => trainIndices.has(i)).length,
+      confusionDensity: computeConfusionDensity(cand.graph),
+      executorCalls: 0,
+      parsed: 0,
+      repaired: 0,
+      traversalFired: 0,
+    });
     evalCache.set(specHash, new Map());
     return cand;
   };
@@ -289,6 +318,22 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
         },
       );
       const parsed = parseExecutorOutput(raw);
+      const diag = candDiag.get(cand.specHash)!;
+      diag.executorCalls++;
+      executorStats.calls++;
+      traversalStats.scored++;
+      if (parsed.parseOk) {
+        diag.parsed++;
+        executorStats.parsed++;
+      }
+      if (parsed.repaired) {
+        diag.repaired++;
+        executorStats.repaired++;
+      }
+      if (rendered.traversalUsed) {
+        diag.traversalFired++;
+        traversalStats.fired++;
+      }
       map.set(item.index, {
         score: opts.scorer(parsed.finalAnswer, item.label),
         predicted: parsed.finalAnswer,
@@ -548,6 +593,12 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
   const winner = rankByShrunk(full)[0]!;
   const wMap = evalCache.get(winner.specHash)!;
   return {
+    diagnostics: {
+      builder: { calls: builderCalls, ...builderStats },
+      executor: executorStats,
+      traversal: traversalStats,
+      candidates: [...candDiag.values()],
+    },
     winner,
     winnerSelectionScore: computeShrunkMean(
       rankIds.map((id) => wMap.get(id)?.score ?? 0),

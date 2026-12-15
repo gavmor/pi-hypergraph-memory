@@ -14,7 +14,13 @@ import {
   multiLabelAtomicF1Scorer,
   parseExecutorOutput,
 } from "../src/core/executor.js";
-import { canonicalizeLabel, hashSpec, normalizeSpec } from "../src/core/normalize.js";
+import {
+  canonicalizeLabel,
+  describeRawSpec,
+  describeSpec,
+  hashSpec,
+  normalizeSpec,
+} from "../src/core/normalize.js";
 import { retrieveAndRender, renderSubgraph } from "../src/core/renderer.js";
 import { retrieveSubgraph } from "../src/core/retriever.js";
 import {
@@ -85,6 +91,31 @@ describe("normalize", () => {
     expect(canonicalizeLabel("peptic ulcer", diseases)).toBe("peptic ulcer disease");
     expect(canonicalizeLabel("ulcer", diseases)).toBeNull(); // matches both -> ambiguous
     expect(canonicalizeLabel("盗窃", ["盗窃罪", "诈骗罪"])).toBe("盗窃罪"); // 2-char CJK allowed
+  });
+
+  test("describeRawSpec counts builder output before filtering; describeSpec after", () => {
+    const raw = {
+      labels: {
+        Fruit: { cues: ["a", "a", 3], distinguish: [["vehicle", "r"]] },
+        ghost: { cues: ["x"] },
+      },
+      exemplars: [0, 999, null],
+      rules: ["r", "r"],
+    };
+    expect(describeRawSpec(raw)).toEqual({
+      labels: 2,
+      cues: 4,
+      distinguish: 1,
+      exemplars: 3,
+      rules: 2,
+    });
+    expect(describeSpec(normalizeSpec(raw, { closedLabels: LABELS }))).toEqual({
+      labels: 1,
+      cues: 1,
+      distinguish: 1,
+      exemplars: 2,
+      rules: 1,
+    });
   });
 
   test("applies Table C.2 caps and drops unknown labels and self/unknown distinguish targets", () => {
@@ -299,6 +330,21 @@ describe("executor", () => {
       parseExecutorOutput("{'reasoning': 'x', 'final_answer': ['fruit', 'tool'],}").finalAnswer,
     ).toBe("fruit, tool");
     expect(parseExecutorOutput("not json at all").parseOk).toBe(false);
+  });
+
+  test("parseOk means a final_answer was recovered; repaired flags non-strict JSON", () => {
+    expect(parseExecutorOutput('{"reasoning": "r", "final_answer": "fruit"}')).toMatchObject({
+      parseOk: true,
+      repaired: false,
+    });
+    expect(
+      parseExecutorOutput('```json\n{"reasoning": "r", "final_answer": "fruit"}\n```'),
+    ).toMatchObject({ parseOk: true, repaired: true });
+    expect(parseExecutorOutput("{'final_answer': 'fruit',}")).toMatchObject({
+      parseOk: true,
+      repaired: true,
+    });
+    expect(parseExecutorOutput("no json")).toMatchObject({ parseOk: false, repaired: false });
   });
 
   test("scorers", () => {
@@ -631,6 +677,38 @@ describe("search", () => {
     expect(seen.every((s) => s === ctl.signal)).toBe(true);
     expect(result.winner.fullyEvaluated).toBe(true);
     expect(result.winner.lineage.operator).toBe("build");
+  });
+
+  test("diagnostics expose spec survival, hallucinated exemplars, the density gate and parse rates", async () => {
+    const sloppy: ExecutorFn = async (prompt, o) => {
+      const strict = await executor(prompt, o);
+      return "```json\n" + strict + "\n```"; // fenced: parsed, but repaired
+    };
+    const noisy: KgSpec = {
+      ...SPEC,
+      exemplars: [...SPEC.exemplars, 777],
+      labels: { ...SPEC.labels, ghost: { cues: ["gone"], distinguish: [] } } as KgSpec["labels"],
+    };
+    const result = await run(
+      async (req) =>
+        req.operator === "build" ? [{ ...noisy, rules: [`d${req.directiveIndex}`] }] : [],
+      {
+        executor: sloppy,
+        maxBuilderCalls: 2,
+        config: { executorMaxRetries: 0, budgetMultiplier: 2 },
+      },
+    );
+    const d = result.diagnostics;
+    expect(d.executor).toEqual({ calls: 80, parsed: 80, repaired: 80 });
+    expect(d.builder).toEqual({ calls: 2, proposed: 2, duplicates: 0 });
+    expect(d.traversal.scored).toBe(80);
+    expect(d.traversal.fired).toBeGreaterThan(0); // SPEC density 2/3 clears the 0.5 gate
+    const c = d.candidates[0]!;
+    expect(c.raw.labels).toBe(4);
+    expect(c.normalized.labels).toBe(3); // "ghost" is not in the closed label set
+    expect(c.normalized.exemplars - c.compiledExemplars).toBe(1); // index 777 is not in train
+    expect(c.confusionDensity).toBeCloseTo(2 / 3);
+    expect(c.executorCalls).toBe(40);
   });
 
   test("maxBuilderCalls caps builder invocations", async () => {

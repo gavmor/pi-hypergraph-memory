@@ -199,7 +199,45 @@ export interface EvaluatedCandidate {
   meanContextChars: number;
 }
 
+/** Entry counts of a spec; compared before and after normalization to see how much of a builder's output survived. */
+export interface SpecStats {
+  labels: number;
+  cues: number;
+  distinguish: number;
+  exemplars: number;
+  rules: number;
+}
+
+export interface CandidateDiagnostics {
+  specHash: string;
+  operator: BuilderOperator | "crossover";
+  generation: number;
+  /** Counts in the builder's raw output, before normalizeSpec. */
+  raw: SpecStats;
+  /** Counts after normalizeSpec (closed labels, Table C.2 caps, dedupe). */
+  normalized: SpecStats;
+  /** Exemplar indices that resolved against train.jsonl; normalized.exemplars - compiledExemplars were hallucinated. */
+  compiledExemplars: number;
+  /** confusion_cluster hyperedges per label; traversal needs >= confusionDensityThreshold. */
+  confusionDensity: number;
+  executorCalls: number;
+  /** Calls where a final_answer was recovered. */
+  parsed: number;
+  /** Calls whose reply was not strict JSON and needed jsonrepair or slicing. */
+  repaired: number;
+  /** Scored items whose retrieval ran graph traversal instead of the flat path. */
+  traversalFired: number;
+}
+
+export interface EvolutionDiagnostics {
+  builder: { calls: number; proposed: number; duplicates: number };
+  executor: { calls: number; parsed: number; repaired: number };
+  traversal: { scored: number; fired: number };
+  candidates: CandidateDiagnostics[];
+}
+
 export interface EvolutionResult {
+  diagnostics: EvolutionDiagnostics;
   winner: EvaluatedCandidate;
   winnerSelectionScore: number;
   winnerRawValScore: number;

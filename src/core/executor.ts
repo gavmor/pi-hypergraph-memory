@@ -41,8 +41,18 @@ export function parseExecutorOutput(raw: string): {
   reasoning: string;
   finalAnswer: string;
   raw: string;
+  /** A final_answer was recovered (possibly via jsonrepair). */
   parseOk: boolean;
+  /** parseOk, but the reply was not strict JSON: fences, prose, quotes or commas needed repair. */
+  repaired: boolean;
 } {
+  const strict = (() => {
+    try {
+      return ExecutorOutputSchema.safeParse(JSON.parse(raw)).success;
+    } catch {
+      return false;
+    }
+  })();
   const candidates = [raw];
   const first = raw.indexOf("{");
   const last = raw.lastIndexOf("}");
@@ -57,13 +67,14 @@ export function parseExecutorOutput(raw: string): {
           finalAnswer: parsed.data.final_answer,
           raw,
           parseOk: true,
+          repaired: !strict,
         };
       }
     } catch {
       // try next slice
     }
   }
-  return { reasoning: "", finalAnswer: normalizeText(raw), raw, parseOk: false };
+  return { reasoning: "", finalAnswer: normalizeText(raw), raw, parseOk: false, repaired: false };
 }
 
 export function callExecutorWithRetry(
