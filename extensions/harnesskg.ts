@@ -190,7 +190,18 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
         ctx.ui.notify("Usage: /hkg-evolve <search-config.json>", "warning");
         return;
       }
-      await runWithStatus(resolve(ctx.cwd, configPath), ctx);
+      const run = runWithStatus(resolve(ctx.cwd, configPath), ctx);
+      // Pi does not dispatch another command while a handler is awaiting, so with a UI the search runs in
+      // the background and the handler returns at once, keeping /hkg-stop reachable. Without a UI (print mode)
+      // the process would exit on return, so wait. runWithStatus reports its own errors.
+      if (ctx.hasUI) {
+        ctx.ui.notify("HarnessKG search started; /hkg-stop cancels it", "info");
+        void run.catch((e) =>
+          ctx.ui.notify(`/hkg-evolve crashed: ${e instanceof Error ? e.message : e}`, "error"),
+        );
+      } else {
+        await run;
+      }
     },
   });
 

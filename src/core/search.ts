@@ -648,6 +648,9 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
     if (!opts.signal?.aborted) throw e;
   }
 
+  if (!full.length && opts.signal?.aborted) {
+    throw new Error("search cancelled before any candidate was fully evaluated");
+  }
   if (!full.length) {
     throw new Error(
       `no candidate was fully evaluated (needs |V| = ${opts.validationRecords.length} executor calls, budget ${budget}); the builder may have returned no valid spec`,

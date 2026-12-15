@@ -804,6 +804,12 @@ describe("search", () => {
     expect(events.at(-1)!.calls).toBeGreaterThanOrEqual(80);
   });
 
+  test("cancelling before any candidate is evaluated reports cancellation, not a builder problem", async () => {
+    const ctl = new AbortController();
+    ctl.abort();
+    await expect(run(async () => [SPEC], { signal: ctl.signal })).rejects.toThrow(/cancelled/);
+  });
+
   test("maxBuilderCalls caps builder invocations", async () => {
     let calls = 0;
     const builder: BuilderFn = async (req) => {
