@@ -29,10 +29,12 @@ const swapped = <T>(items: readonly T[], i: number, j: number): T[] =>
   items.map((item, k) => (k === i ? items[j]! : k === j ? items[i]! : item));
 
 const shuffleDeterministic = <T>(items: readonly T[], rng: RandomGenerator): T[] =>
-  R.pipe(
-    R.range(1, items.length),
-    R.reverse(),
-    R.reduce((acc: T[], i) => swapped(acc, i, uniformInt(rng, 0, i)), [...items]),
+  R.range(1, items.length).reduce(
+    (acc: T[], k) => {
+      const i = items.length - k;
+      return swapped(acc, i, uniformInt(rng, 0, i));
+    },
+    [...items],
   );
 
 export function partitionValidationFolds(
@@ -227,6 +229,7 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
   const allCands = new Map<string, EvaluatedCandidate>();
   // Candidates that failed screening or regressed on the fold ladder are discarded, never reconsidered.
   const rejected = new Set<string>();
+  const screenDelta = new Map<string, number>();
 
   const register = (
     rawSpec: KgSpec,
@@ -456,6 +459,7 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
           delta >= 1 ||
           (p.isCompress && delta >= 0 && p.cand.meanContextChars < p.ref.meanContextChars)
         ) {
+          screenDelta.set(p.cand.specHash, delta);
           survivors.push({ cand: p.cand, ref: p.ref, delta });
         } else {
           rejected.add(p.cand.specHash);
@@ -499,13 +503,27 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
     }
 
     // Spend leftover budget to complete the top partially evaluated candidate
-    const topPartial = opts.signal?.aborted
-      ? undefined
+    // Two tiers: candidates with V_sel evidence rank by shrunk mean. Screening survivors that only have
+    // F0 scores all shrink to the same value, so they rank by screening delta, then F0 mean score.
+    const partial = opts.signal?.aborted
+      ? []
+      : Array.from(allCands.values()).filter(
+          (c) => !c.fullyEvaluated && !rejected.has(c.specHash) && c.evaluatedItemIds.size > 0,
+        );
+    const hasSel = (c: EvaluatedCandidate) =>
+      rankIds.some((id) => evalCache.get(c.specHash)?.has(id));
+    const f0Mean = (c: EvaluatedCandidate) =>
+      R.sumBy(f0, (i) => evalCache.get(c.specHash)?.get(i.index)?.score ?? 0) /
+      Math.max(1, f0.length);
+    const withSel = partial.filter(hasSel);
+    const topPartial = withSel.length
+      ? rankByShrunk(withSel)[0]
       : R.first(
-          rankByShrunk(
-            Array.from(allCands.values()).filter(
-              (c) => !c.fullyEvaluated && !rejected.has(c.specHash) && c.evaluatedItemIds.size > 0,
-            ),
+          R.sortBy(
+            partial,
+            [(c) => screenDelta.get(c.specHash) ?? 0, "desc"],
+            [f0Mean, "desc"],
+            [(c) => c.meanContextChars, "asc"],
           ),
         );
     if (

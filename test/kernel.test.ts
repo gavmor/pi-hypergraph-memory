@@ -560,6 +560,41 @@ describe("search", () => {
     expect(result.spentEvaluations).toBe(90);
   });
 
+  test("leftover budget completes the strongest screening survivor, not the shortest", async () => {
+    // Correct iff MAGIC is in memory; odd items additionally need MAGICX. So MAGIC-only specs are half right.
+    const graded: ExecutorFn = async (prompt) => {
+      const [, n, gold] = /\*\*Problem:\*\*\n.*val item (\d+) \[gold:(\w+)\]/.exec(prompt)!;
+      const ok = prompt.includes("MAGIC") && (Number(n) % 2 === 0 || prompt.includes("MAGICX"));
+      return JSON.stringify({
+        reasoning: "",
+        final_answer: ok ? gold : LABELS[(LABELS.indexOf(gold!) + 1) % 3],
+      });
+    };
+    const withCues = (s: KgSpec, cues: string[]): KgSpec => ({
+      ...s,
+      labels: Object.fromEntries(Object.entries(s.labels).map(([k, v]) => [k, { ...v, cues }])),
+    });
+    const builder: BuilderFn = async (req) => {
+      if (req.operator === "build") return [{ ...SPEC, rules: [`d${req.directiveIndex}`] }];
+      const p = req.parentSpec!;
+      // weak-but-shortest first, so a shortest-wins tie-break would pick it
+      return [
+        withCues(p, ["MAGIC"]),
+        withCues(p, ["MAGICX", "extra padding cue"]),
+        withCues(p, ["MAGICX"]),
+      ];
+    };
+    // budget 5*40 = 200: seeds 80 + three 10-item screens + best's 30-item climb = 140; 60 left, enough to finish one runner-up
+    const result = await run(builder, {
+      maxBuilderCalls: 3,
+      executor: graded,
+      config: { executorMaxRetries: 0, crossoverProb: 0, budgetMultiplier: 5 },
+    });
+    expect(result.spentEvaluations).toBe(170);
+    // both all-correct candidates are non-dominated; the half-right one would have been dominated
+    expect(result.archive).toHaveLength(2);
+  });
+
   test("screen size shrinks to F0 on small validation slices, so every proposal gets screened", async () => {
     const small = val.slice(0, 10); // kappa = 5 < minibatchSize 10
     let sawOther = false;
