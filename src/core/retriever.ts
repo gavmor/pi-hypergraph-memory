@@ -1,291 +1,294 @@
-import { buildIdf, features, similarity, stripAffix, type Features, type Idf } from "./similarity.js";
+import * as R from "remeda";
+import { binarizeHypergraph, computeConfusionDensity } from "./compiler.js";
+import { createTextRanker, stripAffixes, type TextRanker } from "./similarity.js";
 import {
-  DEFAULTS,
+  resolveConfig,
   type BoundaryCase,
-  type Config,
-  type GraphEdge,
-  type HyperGraph,
-  type Retrieval,
-  type RetrievedExample,
+  type EntityNodeAttr,
+  type HarnessConfig,
+  type HyperEdgeNodeAttr,
+  type LeviGraph,
   type RetrievalMode,
+  type RetrievalResult,
+  type RetrievalScorer,
+  type ScoredId,
 } from "./types.js";
 
-interface Prepared {
-  idf: Idf;
-  feat: Map<string, Features>; // example (affix-stripped) and concept nodes
-  exampleIds: string[];
-  conceptIds: string[];
-  exampleText: Map<string, string>;
-  labelOrder: string[];
-  labelsOf: Map<string, string[]>; // example/concept node id -> label texts
-  examplesByLabel: Map<string, string[]>;
-  cuesByLabel: Map<string, string[]>;
-  adj: Map<string, GraphEdge[]>; // traversal adjacency (mode dependent)
-  confusionEdges: number;
-  rules: string[];
+export interface RetrievalIndex {
+  specHash: string;
+  exemplars: TextRanker;
+  cues: TextRanker;
+  labels: TextRanker;
+  lessonIds: string[];
 }
 
-const cache = new WeakMap<HyperGraph, Map<RetrievalMode, Prepared>>();
+export function createRetrievalIndex(
+  graph: LeviGraph,
+  scorer: RetrievalScorer = "idf-jaccard",
+): RetrievalIndex {
+  const exDocs: Array<{ id: string; text: string }> = [];
+  const cueDocs: Array<{ id: string; text: string }> = [];
+  const labelDocs: Array<{ id: string; text: string }> = [];
+  const lessonIds: string[] = [];
 
-/** Replace every n-ary hyperedge with its pairwise (binary) expansion: the "binarized" ablation. */
-function binarize(edges: readonly GraphEdge[]): GraphEdge[] {
-  const out: GraphEdge[] = [];
-  for (const e of edges) {
-    if (e.nodes.length <= 2) {
-      out.push(e);
-      continue;
+  graph.forEachNode((id, attr) => {
+    if (attr.kind !== "entity") return;
+    if (attr.nodeType === "example") exDocs.push({ id, text: attr.text });
+    else if (attr.nodeType === "concept") cueDocs.push({ id, text: attr.text });
+    else if (attr.nodeType === "lesson") lessonIds.push(id);
+    else if (attr.nodeType === "label") {
+      // Label playbook ranking uses label name + attached cues (Appendix C.4)
+      const cues = graph
+        .neighbors(id)
+        .filter(
+          (hid) =>
+            (graph.getNodeAttributes(hid) as HyperEdgeNodeAttr).edgeType === "supports_label",
+        )
+        .flatMap((hid) => graph.neighbors(hid))
+        .map((nid) => graph.getNodeAttributes(nid))
+        .filter((a): a is EntityNodeAttr => a.kind === "entity" && a.nodeType === "concept")
+        .map((a) => a.text);
+      labelDocs.push({ id, text: [attr.text, ...cues].join(" ") });
     }
-    for (let i = 0; i < e.nodes.length; i++)
-      for (let j = i + 1; j < e.nodes.length; j++)
-        out.push({ ...e, id: `${e.id}:${i}-${j}`, nodes: [e.nodes[i]!, e.nodes[j]!] });
-  }
-  return out;
-}
-
-function prepare(graph: HyperGraph, mode: RetrievalMode): Prepared {
-  let perMode = cache.get(graph);
-  if (!perMode) cache.set(graph, (perMode = new Map()));
-  const hit = perMode.get(mode);
-  if (hit) return hit;
-
-  const nodes = Object.values(graph.nodes);
-  const feat = new Map<string, Features>();
-  const exampleText = new Map<string, string>();
-  const exampleIds: string[] = [];
-  const conceptIds: string[] = [];
-  const labelOrder: string[] = [];
-  const rules: string[] = [];
-  for (const n of nodes) {
-    if (n.type === "example") {
-      const t = stripAffix(n.text, graph.sharedPrefix, graph.sharedSuffix);
-      exampleText.set(n.id, t);
-      feat.set(n.id, features(t));
-      exampleIds.push(n.id);
-    } else if (n.type === "concept") {
-      feat.set(n.id, features(n.text));
-      conceptIds.push(n.id);
-    } else if (n.type === "label") labelOrder.push(n.text);
-    else if (n.type === "lesson") rules.push(n.text);
-  }
-
-  const labelsOf = new Map<string, string[]>();
-  const examplesByLabel = new Map<string, string[]>();
-  const cuesByLabel = new Map<string, string[]>();
-  let confusionEdges = 0;
-  for (const e of graph.edges) {
-    if (e.type === "confusion_cluster") confusionEdges++;
-    if (e.type !== "supports_label") continue;
-    const labels = e.nodes.filter((id) => graph.nodes[id]?.type === "label").map((id) => graph.nodes[id]!.text);
-    for (const id of e.nodes) {
-      const n = graph.nodes[id];
-      if (n?.type !== "example" && n?.type !== "concept") continue;
-      labelsOf.set(id, [...(labelsOf.get(id) ?? []), ...labels]);
-      for (const l of labels) {
-        const m = n.type === "example" ? examplesByLabel : cuesByLabel;
-        const k = n.type === "example" ? id : n.text;
-        const list = m.get(l) ?? [];
-        if (!list.includes(k)) list.push(k);
-        m.set(l, list);
-      }
-    }
-  }
-
-  const adj = new Map<string, GraphEdge[]>();
-  for (const e of mode === "binarized" ? binarize(graph.edges) : graph.edges)
-    for (const id of e.nodes) (adj.get(id) ?? adj.set(id, []).get(id)!).push(e);
-
-  const p: Prepared = {
-    idf: buildIdf([...feat.values()]),
-    feat,
-    exampleIds,
-    conceptIds,
-    exampleText,
-    labelOrder,
-    labelsOf,
-    examplesByLabel,
-    cuesByLabel,
-    adj,
-    confusionEdges,
-    rules,
-  };
-  perMode.set(mode, p);
-  return p;
-}
-
-/** Eq. (C.2) qualifier weight of a hyperedge: confidence, log-frequency boost, age decay. */
-function edgeQualifier(e: GraphEdge): number {
-  return (e.confidence * (1 + Math.log(Math.max(1, e.frequency)))) / (1 + e.age);
-}
-
-/**
- * Alg. C.1 traversal: BFS from the seeds, up to `maxHops` hops. Hop j admits edges
- * ranked by (frontier weight × qualifier) until the cumulative count reaches ⌈B_E·(j+1)/H⌉.
- */
-function traverse(
-  p: Prepared,
-  seeds: Map<string, number>,
-  cfg: Config,
-): { visited: Array<{ edge: GraphEdge; score: number }>; hops: Array<{ hop: number; cap: number; admitted: number }> } {
-  const reached = new Set(seeds.keys());
-  let frontier = new Map(seeds);
-  const visited = new Map<string, { edge: GraphEdge; score: number }>();
-  const hops: Array<{ hop: number; cap: number; admitted: number }> = [];
-
-  for (let j = 0; j < cfg.maxHops && frontier.size > 0; j++) {
-    const cap = Math.ceil((cfg.hyperedgeBudget * (j + 1)) / cfg.maxHops);
-    const cand = new Map<string, { edge: GraphEdge; score: number }>();
-    for (const [id, w] of frontier)
-      for (const e of p.adj.get(id) ?? []) {
-        if (visited.has(e.id)) continue;
-        const c = cand.get(e.id) ?? { edge: e, score: 0 };
-        c.score += w * edgeQualifier(e);
-        cand.set(e.id, c);
-      }
-    const ranked = [...cand.values()].sort((a, b) => b.score - a.score || (a.edge.id < b.edge.id ? -1 : 1));
-    const next = new Map<string, number>();
-    let admitted = 0;
-    for (const c of ranked) {
-      if (visited.size >= cap) break;
-      visited.set(c.edge.id, c);
-      admitted++;
-      for (const n of c.edge.nodes) if (!reached.has(n)) next.set(n, Math.max(next.get(n) ?? 0, c.score));
-    }
-    for (const n of next.keys()) reached.add(n);
-    hops.push({ hop: j + 1, cap, admitted });
-    frontier = next;
-  }
-  return { visited: [...visited.values()], hops };
-}
-
-export interface RetrieveOptions {
-  mode?: RetrievalMode;
-  cfg?: Config;
-}
-
-/** Deterministic retrieval (Alg. C.1): seeds, label voting, example selection, gated 2-hop traversal. */
-export function retrieve(graph: HyperGraph, query: string, opts: RetrieveOptions = {}): Retrieval {
-  const mode = opts.mode ?? "hypergraph";
-  const cfg = opts.cfg ?? DEFAULTS;
-  const p = prepare(graph, mode);
-
-  const strippedQuery = stripAffix(query, graph.sharedPrefix, graph.sharedSuffix);
-  const qf = features(strippedQuery);
-  const sims = new Map<string, number>();
-  for (const [id, f] of p.feat) sims.set(id, similarity(qf, f, p.idf));
-  const sim = (id: string) => sims.get(id) ?? 0;
-  const byScore = (ids: string[]) => ids.slice().sort((a, b) => sim(b) - sim(a) || (a < b ? -1 : 1));
-
-  const exSeeds = byScore(p.exampleIds).slice(0, cfg.exemplarSeeds).filter((id) => sim(id) > 0);
-  const cueSeeds = byScore(p.conceptIds).slice(0, cfg.cueSeeds).filter((id) => sim(id) > 0);
-
-  // kNN-style label voting from the seeds.
-  const votes = new Map<string, number>(p.labelOrder.map((l) => [l, 0]));
-  for (const id of [...exSeeds, ...cueSeeds])
-    for (const l of p.labelsOf.get(id) ?? []) votes.set(l, (votes.get(l) ?? 0) + sim(id));
-  const labelRank = p.labelOrder.slice().sort((a, b) => (votes.get(b) ?? 0) - (votes.get(a) ?? 0));
-
-  // Examples: best per covered label, globally capped; DESCENDING similarity here.
-  const chosen = new Set<string>();
-  for (const l of labelRank.filter((x) => p.examplesByLabel.get(x)?.length).slice(0, cfg.maxLabelsCovered))
-    for (const id of byScore(p.examplesByLabel.get(l)!).slice(0, cfg.maxExemplarsPerLabel)) chosen.add(id);
-  const toExample = (id: string): RetrievedExample => ({
-    id,
-    text: p.exampleText.get(id)!,
-    labels: p.labelsOf.get(id) ?? [],
-    similarity: sim(id),
   });
-  const examples = byScore([...chosen]).slice(0, cfg.maxExemplarsTotal).map(toExample);
-
-  const guide = labelRank
-    .filter((l) => p.cuesByLabel.get(l)?.length)
-    .slice(0, cfg.maxPlaybookLabels)
-    .map((label) => ({ label, cues: p.cuesByLabel.get(label)! }));
-
-  // Gate: confusion density per label, then traversal, then boundary cases.
-  const density = p.confusionEdges / Math.max(1, p.labelOrder.length);
-  const seeds = new Map<string, number>([...exSeeds, ...cueSeeds].map((id) => [id, sim(id)]));
-  let skipped: string | undefined;
-  if (mode === "flat") skipped = "flat mode";
-  else if (density < cfg.confusionDensityThreshold) skipped = `confusion density ${density.toFixed(2)} < ${cfg.confusionDensityThreshold}`;
-  else if (seeds.size === 0) skipped = "no seeds";
-
-  let boundary: BoundaryCase[] = [];
-  let hops: Array<{ hop: number; cap: number; admitted: number }> = [];
-  let edgeIds: string[] = [];
-  if (!skipped) {
-    const t = traverse(p, seeds, cfg);
-    hops = t.hops;
-    edgeIds = t.visited.map((v) => v.edge.id);
-    boundary = boundaryCases(graph, p, t.visited, labelRank, votes, examples, sim, mode, cfg);
-    if (boundary.length === 0) skipped = "no boundary cases";
-  }
 
   return {
-    examples,
-    guide,
-    rules: p.rules.slice(0, cfg.maxGlobalRulesRendered),
-    boundary,
-    trace: {
-      mode,
-      strippedQuery,
-      candidateLabels: labelRank.slice(0, 5).map((label) => ({ label, score: votes.get(label) ?? 0 })),
-      confusionDensity: density,
-      traversal: { ran: !skipped || skipped === "no boundary cases", ...(skipped ? { skipped } : {}), hops, edges: edgeIds },
-    },
+    specHash: graph.getAttribute("specHash"),
+    exemplars: createTextRanker(exDocs, scorer),
+    cues: createTextRanker(cueDocs, scorer),
+    labels: createTextRanker(labelDocs, scorer),
+    lessonIds,
   };
 }
 
-function boundaryCases(
-  graph: HyperGraph,
-  p: Prepared,
-  visited: Array<{ edge: GraphEdge; score: number }>,
-  labelRank: string[],
-  votes: Map<string, number>,
-  examples: RetrievedExample[],
-  sim: (id: string) => number,
-  mode: RetrievalMode,
-  cfg: Config,
-): BoundaryCase[] {
-  const cand = new Set(labelRank.filter((l) => (votes.get(l) ?? 0) > 0).slice(0, cfg.candidateLabelsExpanded));
-  const used = new Set(examples.map((e) => e.id));
-  const labelsIn = (e: GraphEdge) => e.nodes.filter((id) => graph.nodes[id]?.type === "label").map((id) => graph.nodes[id]!.text);
-  const confusions = visited.filter((v) => v.edge.type === "confusion_cluster");
+const incidentLabelsOf = (graph: LeviGraph, entityId: string): string[] =>
+  R.unique(
+    graph
+      .neighbors(entityId)
+      .filter(
+        (hid) => (graph.getNodeAttributes(hid) as HyperEdgeNodeAttr).edgeType === "supports_label",
+      )
+      .flatMap((hid) => graph.neighbors(hid))
+      .filter((nid) => {
+        const a = graph.getNodeAttributes(nid);
+        return a.kind === "entity" && a.nodeType === "label";
+      }),
+  );
 
-  const patternsFor = (a: string, b: string): string => {
-    const texts = new Set<string>();
-    for (const { edge } of confusions) {
-      const ls = labelsIn(edge);
-      const match = mode === "hypergraph" ? ls.includes(a) && ls.includes(b) : ls.includes(a) || ls.includes(b);
-      if (!match) continue;
-      for (const id of edge.nodes) if (graph.nodes[id]?.type === "error_pattern") texts.add(graph.nodes[id]!.text);
+const incidentExamplesOf = (graph: LeviGraph, labelId: string): string[] =>
+  R.unique(
+    graph
+      .neighbors(labelId)
+      .filter(
+        (hid) => (graph.getNodeAttributes(hid) as HyperEdgeNodeAttr).edgeType === "supports_label",
+      )
+      .flatMap((hid) => graph.neighbors(hid))
+      .filter((nid) => {
+        const a = graph.getNodeAttributes(nid);
+        return a.kind === "entity" && a.nodeType === "example";
+      }),
+  );
+
+function scoreHyperedge(
+  graph: LeviGraph,
+  hid: string,
+  activation: Map<string, number>,
+  halfLife: number,
+): { edgeScore: number; meanAct: number } {
+  const attr = graph.getNodeAttributes(hid) as HyperEdgeNodeAttr;
+  const members = graph.neighbors(hid);
+  const meanAct = members.length
+    ? R.sumBy(members, (m) => activation.get(m) ?? 0) / members.length
+    : 0;
+  const edgeScore =
+    meanAct *
+    attr.confidence *
+    (1 + Math.log(1 + attr.frequency)) *
+    Math.pow(2, -(attr.age / Math.max(1e-6, halfLife)));
+  return { edgeScore, meanAct };
+}
+
+export function retrieveSubgraph(
+  inputGraph: LeviGraph,
+  query: string,
+  opts?: {
+    mode?: RetrievalMode;
+    scorer?: RetrievalScorer;
+    config?: Partial<HarnessConfig>;
+    index?: RetrievalIndex;
+  },
+): RetrievalResult {
+  const cfg = resolveConfig(opts?.config);
+  const mode = opts?.mode ?? "hypergraph";
+  const graph = mode === "binarized" ? binarizeHypergraph(inputGraph) : inputGraph;
+  const index =
+    opts?.index && mode !== "binarized" && opts.index.specHash === graph.getAttribute("specHash")
+      ? opts.index
+      : createRetrievalIndex(graph, opts?.scorer);
+
+  const { sharedPrefix, sharedSuffix } = graph.getAttributes();
+  const strippedQuery = stripAffixes(query, sharedPrefix, sharedSuffix);
+  const rankedEx = index.exemplars.rankAll(strippedQuery);
+  const exScores = new Map(rankedEx.map((r) => [r.id, r.score]));
+
+  // Select up to 2 exemplars/label across top 14 labels, max 22 overall (Table C.4)
+  const leadingLabels: string[] = [];
+  const allowedLabels = new Set<string>();
+  for (const item of rankedEx) {
+    for (const lid of incidentLabelsOf(graph, item.id)) {
+      if (!allowedLabels.has(lid) && allowedLabels.size < cfg.maxLabelsCovered) {
+        allowedLabels.add(lid);
+        leadingLabels.push(lid);
+      }
     }
-    return [...texts].join("; ");
-  };
+    if (allowedLabels.size >= cfg.maxLabelsCovered) break;
+  }
 
-  const out: BoundaryCase[] = [];
-  const seenPairs = new Set<string>();
-  for (const { edge } of confusions) {
-    const ls = labelsIn(edge);
-    for (const a of ls) {
-      if (!cand.has(a)) continue;
-      for (const b of ls) {
-        if (b === a || seenPairs.has(`${a}|${b}`) || out.length >= cfg.maxBoundaryCases) continue;
-        seenPairs.add(`${a}|${b}`);
-        const ex = (p.examplesByLabel.get(b) ?? [])
-          .filter((id) => !used.has(id))
-          .sort((x, y) => sim(y) - sim(x) || (x < y ? -1 : 1))[0];
-        if (!ex) continue;
-        used.add(ex);
-        out.push({
-          label: a,
-          against: b,
-          rule: patternsFor(a, b),
-          exampleId: ex,
-          text: p.exampleText.get(ex)!,
-          similarity: sim(ex),
+  const labelCounts = new Map<string, number>();
+  const selectedExemplars: ScoredId[] = [];
+  for (const item of rankedEx) {
+    if (selectedExemplars.length >= cfg.maxExemplarsTotal) break;
+    const eligible = incidentLabelsOf(graph, item.id).filter(
+      (lid) => allowedLabels.has(lid) && (labelCounts.get(lid) ?? 0) < cfg.maxExemplarsPerLabel,
+    );
+    if (!eligible.length) continue;
+    selectedExemplars.push(item);
+    for (const lid of eligible) labelCounts.set(lid, (labelCounts.get(lid) ?? 0) + 1);
+  }
+
+  // Boundary cases D gated on >= 0.5 confusion_cluster density
+  const confusionDensity = computeConfusionDensity(inputGraph);
+  const boundaryCases: BoundaryCase[] = [];
+  if (mode !== "flat" && confusionDensity >= cfg.confusionDensityThreshold) {
+    const seenAlts = new Set<string>();
+    for (const leaderId of leadingLabels.slice(0, cfg.candidateLabelsExpanded)) {
+      const clusters = R.sortBy(
+        graph
+          .neighbors(leaderId)
+          .filter(
+            (hid) =>
+              (graph.getNodeAttributes(hid) as HyperEdgeNodeAttr).edgeType === "confusion_cluster",
+          ),
+        [(hid) => (graph.getNodeAttributes(hid) as HyperEdgeNodeAttr).confidence, "desc"],
+        [(hid) => hid, "asc"],
+      );
+      for (const hid of clusters) {
+        if (boundaryCases.length >= cfg.maxBoundaryCases) break;
+        const members = graph.neighbors(hid);
+        const altId = members.find(
+          (m) =>
+            m !== leaderId && (graph.getNodeAttributes(m) as EntityNodeAttr).nodeType === "label",
+        );
+        if (!altId || seenAlts.has(altId)) continue;
+
+        const directRule = members.find(
+          (m) => (graph.getNodeAttributes(m) as EntityNodeAttr).nodeType === "error_pattern",
+        );
+        const bestEx = R.pipe(
+          incidentExamplesOf(graph, altId),
+          R.sortBy([(eid) => exScores.get(eid) ?? 0, "desc"]),
+          R.first(),
+        );
+        seenAlts.add(altId);
+        boundaryCases.push({
+          sourceLabel: (graph.getNodeAttributes(leaderId) as EntityNodeAttr).text,
+          alternativeLabel: (graph.getNodeAttributes(altId) as EntityNodeAttr).text,
+          ruleText: directRule ? (graph.getNodeAttributes(directRule) as EntityNodeAttr).text : "",
+          exemplarId: bestEx ?? null,
+          confidence: (graph.getNodeAttributes(hid) as HyperEdgeNodeAttr).confidence,
         });
       }
     }
   }
-  return out;
+
+  const rawLabelRanking = index.labels.rankAll(strippedQuery);
+  if (!boundaryCases.length || mode === "flat") {
+    return {
+      strippedQuery,
+      mode,
+      traversalUsed: false,
+      confusionDensity,
+      selectedExemplars,
+      traversedExemplars: [],
+      boundaryCases: [],
+      rankedLabelIds: rawLabelRanking,
+      traversedHyperedgeIds: [],
+      lessonIds: index.lessonIds.slice(0, cfg.maxGlobalRulesRendered),
+    };
+  }
+
+  // Breadth-first hypergraph expansion with per-hop edge budget ceil(B_E * (j + 1) / H)
+  const activation = new Map<string, number>();
+  for (const e of rankedEx.slice(0, cfg.exemplarSeeds))
+    if (e.score > 0) activation.set(e.id, e.score);
+  for (const c of index.cues.rankAll(strippedQuery).slice(0, cfg.cueSeeds)) {
+    if (c.score > 0) activation.set(c.id, Math.max(activation.get(c.id) ?? 0, c.score));
+  }
+
+  const visitedHedges = new Set<string>();
+  const traversedHyperedgeIds: string[] = [];
+  let frontier = new Set<string>(activation.keys());
+
+  for (let hop = 0; hop < cfg.maxHops; hop++) {
+    const remaining =
+      Math.ceil((cfg.hyperedgeBudget * (hop + 1)) / cfg.maxHops) - traversedHyperedgeIds.length;
+    if (remaining <= 0 || !frontier.size) break;
+
+    const candidates = R.pipe(
+      Array.from(frontier),
+      R.flatMap((nid) => graph.neighbors(nid)),
+      R.unique(),
+      R.filter((hid) => !visitedHedges.has(hid)),
+      R.map((hid) => ({ hid, ...scoreHyperedge(graph, hid, activation, cfg.recencyHalfLife) })),
+      R.filter((x) => x.edgeScore > 0),
+      R.sortBy([(x) => x.edgeScore, "desc"], [(x) => x.hid, "asc"]),
+      R.take(remaining),
+    );
+
+    const nextFrontier = new Set<string>();
+    for (const c of candidates) {
+      visitedHedges.add(c.hid);
+      traversedHyperedgeIds.push(c.hid);
+      for (const nid of graph.neighbors(c.hid)) {
+        if (!activation.has(nid)) {
+          activation.set(nid, c.meanAct);
+          nextFrontier.add(nid);
+        }
+      }
+    }
+    frontier = nextFrontier;
+  }
+
+  const traversedEntities = R.unique(traversedHyperedgeIds.flatMap((hid) => graph.neighbors(hid)));
+  const traversedExemplars: ScoredId[] = R.pipe(
+    traversedEntities,
+    R.filter((id) => (graph.getNodeAttributes(id) as EntityNodeAttr).nodeType === "example"),
+    R.map((id) => ({ id, score: exScores.get(id) ?? activation.get(id) ?? 0 })),
+    R.sortBy([(x) => x.score, "desc"], [(x) => x.id, "asc"]),
+  );
+
+  const labelBoost = new Map(
+    traversedEntities
+      .filter((id) => (graph.getNodeAttributes(id) as EntityNodeAttr).nodeType === "label")
+      .map((id) => [id, activation.get(id) ?? 0]),
+  );
+
+  const rankedLabelIds = R.sortBy(
+    rawLabelRanking.map((r) => ({ id: r.id, score: r.score + (labelBoost.get(r.id) ?? 0) })),
+    [(x) => x.score, "desc"],
+    [(x) => x.id, "asc"],
+  );
+
+  return {
+    strippedQuery,
+    mode,
+    traversalUsed: true,
+    confusionDensity,
+    selectedExemplars,
+    traversedExemplars,
+    boundaryCases,
+    rankedLabelIds,
+    traversedHyperedgeIds,
+    lessonIds: index.lessonIds.slice(0, cfg.maxGlobalRulesRendered),
+  };
 }

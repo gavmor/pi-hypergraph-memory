@@ -1,0 +1,16 @@
+pre-commit:
+  parallel: true
+  commands:
+    oxlint:
+      glob: "*.{ts,tsx,js,jsx,mjs,cjs}"
+      run: bunx oxlint {staged_files}
+    oxfmt:
+      glob: "*.{ts,tsx,js,jsx,mjs,cjs,json,jsonc,md,yml,yaml,css,html}"
+      run: bunx oxfmt {staged_files}
+      stage_fixed: true
+    tsc:
+      glob: "*.{ts,tsx}"
+      run: bun run typecheck
+    test:
+      glob: "*.{ts,tsx}"
+      run: bun test

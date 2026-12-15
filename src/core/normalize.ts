@@ -1,157 +1,152 @@
 import { createHash } from "node:crypto";
-import { DEFAULTS, type Config, type KgSpec, type TrainingRecord } from "./types.js";
+import { canonicalize } from "json-canonicalize";
+import * as R from "remeda";
+import { z } from "zod";
+import {
+  resolveConfig,
+  type DistinguishRule,
+  type HarnessConfig,
+  type KgSpec,
+  type LabelSpecBlock,
+  type LabelValue,
+} from "./types.js";
 
-export function normText(s: string): string {
-  return s.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+export const normalizeText = (s: string): string => s.trim().replace(/\s+/g, " ");
+
+export const truncateText = (s: string, max: number): string => {
+  const clean = normalizeText(s);
+  return clean.length <= max ? clean : clean.slice(0, max).trimEnd();
+};
+
+export const normalizeLabelValue = (label: LabelValue): string[] =>
+  R.unique((Array.isArray(label) ? label : [label]).map(normalizeText).filter(Boolean));
+
+/** Closed-label canonicalization: exact CI match -> closest-length CI containment -> drop. */
+export function canonicalizeLabel(raw: string, closedLabels?: readonly string[]): string | null {
+  const clean = normalizeText(raw);
+  if (!clean) return null;
+  if (!closedLabels?.length) return clean;
+
+  const lower = clean.toLowerCase();
+  const normalized = closedLabels.map(normalizeText);
+  const exact = normalized.find((c) => c.toLowerCase() === lower);
+  if (exact) return exact;
+
+  return (
+    R.pipe(
+      normalized,
+      R.filter((c) => c.toLowerCase().includes(lower) || lower.includes(c.toLowerCase())),
+      R.sortBy((c) => Math.abs(c.length - clean.length)),
+      R.first(),
+    ) ?? null
+  );
 }
 
-function stableStringify(v: unknown): string {
-  if (Array.isArray(v)) return `[${v.map(stableStringify).join(",")}]`;
-  if (v && typeof v === "object") {
-    const o = v as Record<string, unknown>;
-    return `{${Object.keys(o)
-      .sort()
-      .map((k) => `${JSON.stringify(k)}:${stableStringify(o[k])}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(v) ?? "null";
+const RawDistinguishSchema = z.union([
+  z.tuple([z.string(), z.string()]).transform(([against, rule]) => ({ against, rule })),
+  z
+    .object({
+      against: z.string().optional(),
+      label: z.string().optional(),
+      confusable: z.string().optional(),
+      rule: z.string().optional(),
+      difference: z.string().optional(),
+      text: z.string().optional(),
+    })
+    .transform((o) => ({
+      against: o.against ?? o.label ?? o.confusable ?? "",
+      rule: o.rule ?? o.difference ?? o.text ?? "",
+    })),
+]);
+
+const RawBlockSchema = z.object({
+  cues: z.array(z.unknown()).catch([]),
+  distinguish: z.array(z.unknown()).catch([]),
+});
+
+const RawSpecSchema = z.object({
+  labels: z
+    .union([
+      z.array(z.record(z.unknown())).transform((arr) =>
+        arr.flatMap((e) => {
+          const name =
+            typeof e.label === "string" ? e.label : typeof e.name === "string" ? e.name : null;
+          return name ? ([[name, e]] as const) : [];
+        }),
+      ),
+      z.record(z.unknown()).transform((rec) => Object.entries(rec)),
+    ])
+    .catch([]),
+  exemplars: z.array(z.unknown()).catch([]),
+  rules: z.array(z.unknown()).catch([]),
+});
+
+export function normalizeSpec(
+  raw: unknown,
+  opts?: { closedLabels?: readonly string[]; config?: Partial<HarnessConfig> },
+): KgSpec {
+  const cfg = resolveConfig(opts?.config);
+  const parsed = RawSpecSchema.catch({ labels: [], exemplars: [], rules: [] }).parse(raw);
+
+  const labelPairs = R.pipe(
+    parsed.labels,
+    R.map(([rawName, rawBlock]) => {
+      const name = canonicalizeLabel(rawName, opts?.closedLabels);
+      if (!name) return null;
+      const block = RawBlockSchema.catch({ cues: [], distinguish: [] }).parse(rawBlock);
+
+      const cues = R.pipe(
+        block.cues,
+        R.filter((c): c is string => typeof c === "string"),
+        R.map((c) => truncateText(c, cfg.maxCueChars)),
+        R.filter(Boolean),
+        R.uniqueBy((c) => c.toLowerCase()),
+        R.take(cfg.maxCuesPerLabel),
+      );
+
+      const distinguish: DistinguishRule[] = R.pipe(
+        block.distinguish,
+        R.map((d) => RawDistinguishSchema.safeParse(d)),
+        R.filter((r) => r.success),
+        R.map((r) => {
+          const against = canonicalizeLabel(r.data.against, opts?.closedLabels);
+          const rule = truncateText(r.data.rule, cfg.maxDistinguishChars);
+          return against && against !== name && rule ? { against, rule } : null;
+        }),
+        R.filter(R.isNonNullish),
+        R.uniqueBy((d) => `${d.against.toLowerCase()}::${d.rule.toLowerCase()}`),
+        R.take(cfg.maxDistinguishPerLabel),
+      );
+
+      return [name, { cues, distinguish }] as [string, LabelSpecBlock];
+    }),
+    R.filter(R.isNonNullish),
+    R.uniqueBy(([name]) => name),
+    R.sortBy(([name]) => name),
+  );
+
+  const exemplars = R.pipe(
+    parsed.exemplars,
+    // z.coerce.number() would turn null/""/true into 0/0/1, so admit only numbers and numeric strings.
+    R.filter((v) => typeof v === "number" || (typeof v === "string" && v.trim() !== "")),
+    R.map((v) => z.coerce.number().int().nonnegative().safeParse(v)),
+    R.filter((r) => r.success),
+    R.map((r) => r.data),
+    R.unique(),
+    R.sortBy((n) => n),
+  );
+
+  const rules = R.pipe(
+    parsed.rules,
+    R.filter((r): r is string => typeof r === "string"),
+    R.map((r) => truncateText(r, cfg.maxGlobalRuleChars)),
+    R.filter(Boolean),
+    R.uniqueBy((r) => r.toLowerCase()),
+    R.take(cfg.maxGlobalRules),
+  );
+
+  return { labels: Object.fromEntries(labelPairs), exemplars, rules };
 }
 
-/** Key-order-independent content hash (sha256, hex prefix). */
-export function contentHash(v: unknown, len = 16): string {
-  return createHash("sha256").update(stableStringify(v)).digest("hex").slice(0, len);
-}
-
-function clip(s: string, max: number): string {
-  const t = s.replace(/\s+/g, " ").trim();
-  return t.length <= max ? t : t.slice(0, max).trimEnd();
-}
-
-/**
- * Canonicalize a builder-supplied label against a closed inventory:
- * case-insensitive exact match, then containment (inventory label inside the
- * name — unique longest wins; or the name inside exactly one inventory label).
- * Returns null when nothing matches unambiguously.
- */
-export function canonicalizeLabel(name: string, closed: readonly string[]): string | null {
-  const n = normText(name);
-  if (!n) return null;
-  const norm = closed.map((c) => [c, normText(c)] as const);
-  const exact = norm.find(([, cn]) => cn === n);
-  if (exact) return exact[0];
-
-  const inside = norm.filter(([, cn]) => cn && n.includes(cn));
-  if (inside.length) {
-    const longest = Math.max(...inside.map(([, cn]) => cn.length));
-    const top = inside.filter(([, cn]) => cn.length === longest);
-    return top.length === 1 ? top[0]![0] : null;
-  }
-  const contains = norm.filter(([, cn]) => cn.includes(n));
-  return contains.length === 1 ? contains[0]![0] : null;
-}
-
-export interface NormalizeContext {
-  /** Closed label inventory. Names that do not canonicalize are dropped. */
-  closedLabels: readonly string[];
-  /** Valid exemplar indices (TrainingRecord.index values). */
-  trainIndices: ReadonlySet<number>;
-  cfg?: Config;
-}
-
-export interface NormalizeResult {
-  spec: KgSpec;
-  warnings: string[];
-}
-
-const asArray = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
-const asString = (v: unknown): string => (typeof v === "string" ? v : "");
-
-/** Coerce arbitrary builder JSON into a capped, closed-label KgSpec (Table C.2). */
-export function normalizeSpec(raw: unknown, ctx: NormalizeContext): NormalizeResult {
-  const cfg = ctx.cfg ?? DEFAULTS;
-  const warnings: string[] = [];
-  const spec: KgSpec = { labels: {}, exemplars: [], rules: [] };
-  const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-
-  const rawLabels = (r.labels && typeof r.labels === "object" ? r.labels : {}) as Record<string, unknown>;
-  for (const [name, blockRaw] of Object.entries(rawLabels)) {
-    const label = canonicalizeLabel(name, ctx.closedLabels);
-    if (!label) {
-      warnings.push(`dropped unknown label "${name}"`);
-      continue;
-    }
-    const block = (blockRaw && typeof blockRaw === "object" ? blockRaw : {}) as Record<string, unknown>;
-    const out = (spec.labels[label] ??= { cues: [], distinguish: [] });
-
-    const seenCues = new Set(out.cues.map(normText));
-    for (const c of asArray(block.cues)) {
-      const cue = clip(asString(c), cfg.maxCueChars);
-      if (!cue || seenCues.has(normText(cue))) continue;
-      seenCues.add(normText(cue));
-      out.cues.push(cue);
-    }
-    for (const d of asArray(block.distinguish)) {
-      const dd = (d && typeof d === "object" ? d : {}) as Record<string, unknown>;
-      const against = canonicalizeLabel(asString(dd.against), ctx.closedLabels);
-      const rule = clip(asString(dd.rule), cfg.maxDistinguishChars);
-      if (!against || against === label || !rule) {
-        if (asString(dd.against)) warnings.push(`dropped distinguish ${label} vs "${asString(dd.against)}"`);
-        continue;
-      }
-      if (out.distinguish.some((x) => x.against === against && normText(x.rule) === normText(rule))) continue;
-      out.distinguish.push({ against, rule });
-    }
-  }
-  for (const [label, block] of Object.entries(spec.labels)) {
-    if (block.cues.length > cfg.maxCuesPerLabel) {
-      warnings.push(`${label}: cues capped at ${cfg.maxCuesPerLabel}`);
-      block.cues.length = cfg.maxCuesPerLabel;
-    }
-    if (block.distinguish.length > cfg.maxDistinguishPerLabel) {
-      warnings.push(`${label}: distinguish capped at ${cfg.maxDistinguishPerLabel}`);
-      block.distinguish.length = cfg.maxDistinguishPerLabel;
-    }
-  }
-
-  const seenEx = new Set<number>();
-  for (const e of asArray(r.exemplars)) {
-    const n = typeof e === "number" ? e : typeof e === "string" && e.trim() !== "" ? Number(e) : NaN;
-    if (!Number.isInteger(n) || !ctx.trainIndices.has(n)) {
-      warnings.push(`dropped exemplar ${String(e)}: not in train`);
-      continue;
-    }
-    if (!seenEx.has(n)) {
-      seenEx.add(n);
-      spec.exemplars.push(n);
-    }
-  }
-
-  const seenRules = new Set<string>();
-  for (const x of asArray(r.rules)) {
-    const rule = clip(asString(x), cfg.maxGlobalRuleChars);
-    if (!rule || seenRules.has(normText(rule))) continue;
-    seenRules.add(normText(rule));
-    spec.rules.push(rule);
-  }
-  if (spec.rules.length > cfg.maxGlobalRules) {
-    warnings.push(`rules capped at ${cfg.maxGlobalRules}`);
-    spec.rules.length = cfg.maxGlobalRules;
-  }
-  return { spec, warnings };
-}
-
-/** Parse labels.txt: one label per line; blank lines and `#` comments ignored. */
-export function parseLabelsText(text: string): string[] {
-  const out: string[] = [];
-  for (const line of text.split(/\r?\n/)) {
-    const t = line.trim();
-    if (t && !t.startsWith("#") && !out.includes(t)) out.push(t);
-  }
-  return out;
-}
-
-export function labelsOfTrain(train: readonly TrainingRecord[]): string[] {
-  const out = new Set<string>();
-  for (const t of train) for (const l of Array.isArray(t.label) ? t.label : [t.label]) out.add(l);
-  return [...out];
-}
+export const hashSpec = (spec: KgSpec): string =>
+  createHash("sha256").update(canonicalize(spec)).digest("hex");

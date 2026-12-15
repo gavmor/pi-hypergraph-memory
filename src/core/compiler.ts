@@ -1,149 +1,244 @@
-import { contentHash, labelsOfTrain, normalizeSpec, normText } from "./normalize.js";
-import { commonPrefix, commonSuffix } from "./similarity.js";
+import { createHash } from "node:crypto";
+import { UndirectedGraph } from "graphology";
+import { hashSpec, normalizeLabelValue, normalizeSpec, normalizeText } from "./normalize.js";
+import { computeSharedAffixes, stripAffixes } from "./similarity.js";
 import {
-  atomicLabels,
-  DEFAULTS,
-  type Config,
+  resolveConfig,
   type EdgeType,
-  type GraphEdge,
-  type GraphNode,
-  type HyperGraph,
+  type EntityNodeAttr,
+  type HarnessConfig,
+  type HyperEdgeNodeAttr,
   type KgSpec,
+  type LabeledRecord,
+  type LeviGraph,
+  type LeviGraphAttr,
+  type LeviNodeAttr,
   type NodeType,
-  type TrainingRecord,
+  type SerializedHyperGraph,
 } from "./types.js";
 
-/**
- * Full pipeline for untrusted builder output: closed-label canonicalization, caps,
- * exemplar resolution against `train`, then deterministic compilation.
- * The closed inventory is `closedLabels` ∪ the labels seen in `train`.
- */
-export function compileRaw(
-  raw: unknown,
-  train: readonly TrainingRecord[],
-  opts: { closedLabels?: readonly string[]; cfg?: Config } = {},
-): { spec: KgSpec; graph: HyperGraph; stats: CompileStats; warnings: string[] } {
-  const cfg = opts.cfg ?? DEFAULTS;
-  const closed = [...new Set([...(opts.closedLabels ?? []), ...labelsOfTrain(train)])];
-  const { spec, warnings } = normalizeSpec(raw, {
-    closedLabels: closed,
-    trainIndices: new Set(train.map((t) => t.index)),
-    cfg,
-  });
-  return { spec, ...compileGraph(spec, train, cfg), warnings };
-}
+export const entityIdFor = (type: NodeType, text: string): string =>
+  `${type}:${createHash("sha256")
+    .update(`${type}::${normalizeText(text).toLowerCase()}`)
+    .digest("hex")
+    .slice(0, 16)}`;
 
-export interface CompileStats {
-  specHash: string;
-  nodes: number;
-  edges: number;
-  labels: number;
-  cues: number;
-  examples: number;
-  confusionEdges: number;
-  unresolvedExemplars: number[];
-  sharedPrefixChars: number;
-  sharedSuffixChars: number;
-}
+const hyperedgeIdFor = (type: EdgeType, participantIds: readonly string[]): string => {
+  const key = `${type}::${Array.from(new Set(participantIds)).sort().join("|")}`;
+  return `hedge:${createHash("sha256").update(key).digest("hex").slice(0, 16)}`;
+};
 
-/**
- * Deterministic Γ(σ, D_tr) -> hypergraph (Table C.3).
- *
- * - label node per label; concept node per cue with a supports_label edge [label, cue]
- * - example node per exemplar, bound to its RECORDED training label(s) (builder labels are never consulted)
- * - error_pattern node per distinguish rule with a confusion_cluster edge [label, against, rule]
- * - lesson node per global rule
- * - nodes dedupe by (type, normalized text); duplicate hyperedges merge by frequency++ / mean confidence
- */
-export function compileGraph(
-  spec: KgSpec,
-  train: readonly TrainingRecord[],
-  cfg: Config = DEFAULTS,
-): { graph: HyperGraph; stats: CompileStats } {
-  const byIndex = new Map(train.map((t) => [t.index, t] as const));
-  const nodes: Record<string, GraphNode> = {};
-  const edges = new Map<string, GraphEdge>();
-
-  const addNode = (type: NodeType, text: string, meta?: Record<string, unknown>): string => {
-    const id = `${type}:${contentHash([type, normText(text)], 10)}`;
-    nodes[id] ??= { id, type, text, ...(meta ? { meta } : {}) };
+function upsertEntity(
+  graph: LeviGraph,
+  nodeType: NodeType,
+  text: string,
+  extra?: Partial<Omit<EntityNodeAttr, "kind" | "nodeType" | "text">>,
+): string {
+  const clean = normalizeText(text);
+  const id = entityIdFor(nodeType, clean);
+  if (graph.hasNode(id)) {
+    if (extra) graph.mergeNodeAttributes(id, extra);
     return id;
-  };
+  }
+  graph.addNode(id, { kind: "entity", nodeType, text: clean, ...extra });
+  return id;
+}
 
-  const addEdge = (type: EdgeType, participants: string[], confidence: number, source: string): void => {
-    const key = `${type}|${[...participants].sort().join("|")}`;
-    const prev = edges.get(key);
-    if (prev) {
-      prev.confidence = (prev.confidence * prev.frequency + confidence) / (prev.frequency + 1);
-      prev.frequency += 1;
-      return;
-    }
-    edges.set(key, {
-      id: `e:${contentHash(key, 10)}`,
-      type,
-      nodes: participants,
+function upsertHyperedge(
+  graph: LeviGraph,
+  edgeType: EdgeType,
+  participantIds: readonly string[],
+  confidence: number,
+  source: string,
+  split?: string,
+): void {
+  const unique = Array.from(new Set(participantIds));
+  if (unique.length < 2) return;
+
+  const hid = hyperedgeIdFor(edgeType, unique);
+  if (graph.hasNode(hid)) {
+    graph.updateNodeAttributes(hid, (prev) => {
+      const e = prev as HyperEdgeNodeAttr;
+      const nextFreq = e.frequency + 1;
+      return {
+        ...e,
+        frequency: nextFreq,
+        confidence: (e.confidence * e.frequency + confidence) / nextFreq,
+      };
+    });
+  } else {
+    graph.addNode(hid, {
+      kind: "hyperedge",
+      edgeType,
       confidence,
       frequency: 1,
       age: 0,
       source,
+      ...(split ? { split } : {}),
     });
-  };
+  }
 
-  const label = (name: string): string => addNode("label", name);
+  // Explicit keys: graphology's auto-generated edge keys are process-global counters, which would make
+  // the exported graph.json differ between identical compiles.
+  for (const pid of unique) {
+    graph.mergeEdgeWithKey(`${hid}>${pid}`, hid, pid);
+  }
+}
 
-  let cues = 0;
-  for (const [name, block] of Object.entries(spec.labels)) {
-    const l = label(name);
-    for (const cue of block.cues) {
-      addEdge("supports_label", [l, addNode("concept", cue)], cfg.cueEdgeConfidence, "cue");
-      cues++;
+export function compileSpec(
+  rawSpec: KgSpec,
+  trainRecords: readonly LabeledRecord[],
+  opts?: {
+    closedLabels?: readonly string[];
+    config?: Partial<HarnessConfig>;
+    source?: string;
+    split?: string;
+  },
+): LeviGraph {
+  const cfg = resolveConfig(opts?.config);
+  const spec = normalizeSpec(rawSpec, { closedLabels: opts?.closedLabels, config: cfg });
+  const { prefix: sharedPrefix, suffix: sharedSuffix } = computeSharedAffixes(
+    trainRecords.map((r) => r.text),
+  );
+
+  const graph: LeviGraph = new UndirectedGraph<
+    LeviNodeAttr,
+    Record<string, never>,
+    LeviGraphAttr
+  >();
+  graph.mergeAttributes({ specHash: hashSpec(spec), sharedPrefix, sharedSuffix });
+
+  const source = opts?.source ?? "builder";
+  const split = opts?.split ?? "train";
+
+  for (const [labelName, block] of Object.entries(spec.labels)) {
+    const labelId = upsertEntity(graph, "label", labelName);
+
+    if (block.cues.length > 0) {
+      const cueIds = block.cues.map((c) => upsertEntity(graph, "concept", c));
+      upsertHyperedge(
+        graph,
+        "supports_label",
+        [labelId, ...cueIds],
+        cfg.cueEdgeConfidence,
+        `${source}:cues`,
+        split,
+      );
     }
+
     for (const d of block.distinguish) {
-      const pattern = addNode("error_pattern", d.rule, { labels: [name, d.against] });
-      addEdge("confusion_cluster", [l, label(d.against), pattern], cfg.confusionEdgeConfidence, "distinguish");
+      const otherId = upsertEntity(graph, "label", d.against);
+      const errId = upsertEntity(graph, "error_pattern", d.rule);
+      upsertHyperedge(
+        graph,
+        "confusion_cluster",
+        [labelId, otherId, errId],
+        cfg.confusionEdgeConfidence,
+        `${source}:distinguish`,
+        split,
+      );
     }
   }
-  for (const rule of spec.rules) addNode("lesson", rule);
 
-  const unresolved: number[] = [];
-  const bound = new Set<string>();
+  const byIndex = new Map(trainRecords.map((r) => [r.index, r]));
   for (const idx of spec.exemplars) {
     const rec = byIndex.get(idx);
-    if (!rec) {
-      unresolved.push(idx);
-      continue;
+    if (!rec) continue;
+    const atomicLabels = normalizeLabelValue(rec.label);
+    if (!atomicLabels.length) continue;
+
+    const exId = upsertEntity(
+      graph,
+      "example",
+      stripAffixes(rec.text, sharedPrefix, sharedSuffix),
+      {
+        trainIndex: rec.index,
+        rawText: rec.text,
+        labels: atomicLabels,
+      },
+    );
+    for (const lbl of atomicLabels) {
+      const lblId = upsertEntity(graph, "label", lbl);
+      upsertHyperedge(
+        graph,
+        "supports_label",
+        [exId, lblId],
+        cfg.exemplarEdgeConfidence,
+        `${source}:exemplar`,
+        split,
+      );
     }
-    const ex = addNode("example", rec.text, { index: rec.index });
-    bound.add(ex);
-    for (const l of atomicLabels(rec.label)) addEdge("supports_label", [label(l), ex], cfg.exemplarEdgeConfidence, "exemplar");
   }
 
-  const texts = train.map((t) => t.text);
-  const sharedPrefix = commonPrefix(texts);
-  const sharedSuffix = commonSuffix(texts, sharedPrefix.length);
-  const edgeList = [...edges.values()];
-  const specHash = contentHash({
-    spec,
-    exemplars: [...bound].map((id) => nodes[id]!.text),
-    labels: [...new Set(Object.values(nodes).filter((n) => n.type === "label").map((n) => n.text))].sort(),
-    sharedPrefix,
-    sharedSuffix,
+  for (const rule of spec.rules) upsertEntity(graph, "lesson", rule);
+  return graph;
+}
+
+export const serializeHypergraph = (graph: LeviGraph): SerializedHyperGraph => graph.export();
+export const deserializeHypergraph = (json: SerializedHyperGraph): LeviGraph =>
+  UndirectedGraph.from<LeviNodeAttr, Record<string, never>, LeviGraphAttr>(json);
+
+export function computeConfusionDensity(graph: LeviGraph): number {
+  let labels = 0;
+  let clusters = 0;
+  graph.forEachNode((_id, attr) => {
+    if (attr.kind === "entity" && attr.nodeType === "label") labels++;
+    else if (attr.kind === "hyperedge" && attr.edgeType === "confusion_cluster") clusters++;
+  });
+  return labels > 0 ? clusters / labels : 0;
+}
+
+/** Section 6.2 counterfactual: project hyperedges of arity > 2 onto pairwise edges. */
+export function binarizeHypergraph(graph: LeviGraph): LeviGraph {
+  const out: LeviGraph = new UndirectedGraph<LeviNodeAttr, Record<string, never>, LeviGraphAttr>();
+  out.mergeAttributes(graph.getAttributes());
+
+  graph.forEachNode((id, attr) => {
+    if (attr.kind === "entity") out.addNode(id, { ...attr });
   });
 
-  const typeCount = (t: NodeType) => Object.values(nodes).filter((n) => n.type === t).length;
-  return {
-    graph: { specHash, sharedPrefix, sharedSuffix, nodes, edges: edgeList },
-    stats: {
-      specHash,
-      nodes: Object.keys(nodes).length,
-      edges: edgeList.length,
-      labels: typeCount("label"),
-      cues,
-      examples: bound.size,
-      confusionEdges: edgeList.filter((e) => e.type === "confusion_cluster").length,
-      unresolvedExemplars: unresolved,
-      sharedPrefixChars: sharedPrefix.length,
-      sharedSuffixChars: sharedSuffix.length,
-    },
-  };
+  graph.forEachNode((id, attr) => {
+    if (attr.kind !== "hyperedge") return;
+    const members = graph.neighbors(id);
+    if (members.length <= 2) {
+      upsertHyperedge(out, attr.edgeType, members, attr.confidence, attr.source, attr.split);
+      return;
+    }
+    for (let i = 0; i < members.length; i++) {
+      for (let j = i + 1; j < members.length; j++) {
+        upsertHyperedge(
+          out,
+          attr.edgeType,
+          [members[i]!, members[j]!],
+          attr.confidence,
+          attr.source,
+          attr.split,
+        );
+      }
+    }
+  });
+  return out;
+}
+
+/** Appendix A.2 online streaming helper: insert one revealed labeled example in place on a copy. */
+export function addOnlineExample(
+  graph: LeviGraph,
+  rec: LabeledRecord,
+  confidence = 1.0,
+): LeviGraph {
+  const next = graph.copy();
+  const { sharedPrefix, sharedSuffix } = next.getAttributes();
+  const atomicLabels = normalizeLabelValue(rec.label);
+  if (!atomicLabels.length) return next;
+
+  const exId = upsertEntity(next, "example", stripAffixes(rec.text, sharedPrefix, sharedSuffix), {
+    trainIndex: rec.index,
+    rawText: rec.text,
+    labels: atomicLabels,
+  });
+  for (const lbl of atomicLabels) {
+    const lblId = upsertEntity(next, "label", lbl);
+    upsertHyperedge(next, "supports_label", [exId, lblId], confidence, "online:exemplar", "stream");
+  }
+  return next;
 }

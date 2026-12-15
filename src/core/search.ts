@@ -1,282 +1,619 @@
-import { crossover } from "./crossover.js";
-import { compileGraph } from "./compiler.js";
-import { buildExecutorPrompt, parseExecutorOutput, scoreAnswer } from "./executor.js";
-import { labelsOfTrain, normalizeSpec } from "./normalize.js";
-import { render } from "./renderer.js";
-import { retrieve } from "./retriever.js";
-import { mulberry32, shuffle } from "./rng.js";
+import { uniformFloat64 } from "pure-rand/distribution/uniformFloat64";
+import { uniformInt } from "pure-rand/distribution/uniformInt";
+import { xoroshiro128plus } from "pure-rand/generator/xoroshiro128plus";
+import type { RandomGenerator } from "pure-rand/types/RandomGenerator";
+import * as R from "remeda";
+import { addOnlineExample, compileSpec } from "./compiler.js";
+import { crossoverSpecs, selectLeastOverlappingPair } from "./crossover.js";
+import { callExecutorWithRetry, formatExecutorPrompt, parseExecutorOutput } from "./executor.js";
+import { hashSpec, normalizeLabelValue, normalizeSpec } from "./normalize.js";
+import { retrieveAndRender } from "./renderer.js";
+import { createRetrievalIndex, type RetrievalIndex } from "./retriever.js";
 import {
-  atomicLabels,
   resolveConfig,
-  type FailureItem,
-  type HyperGraph,
-  type ItemResult,
+  type BuilderFn,
+  type EvaluatedCandidate,
+  type EvolutionResult,
+  type ExecutorFn,
+  type FailurePack,
+  type HarnessConfig,
+  type ItemScorer,
   type KgSpec,
-  type SearchCandidateSummary,
-  type SearchConfig,
-  type SearchEvent,
-  type SearchInputs,
-  type SearchResult,
+  type LabeledRecord,
+  type LeviGraph,
+  type RetrievalMode,
+  type RetrievalScorer,
 } from "./types.js";
 
-export type { SearchConfig } from "./types.js";
-
-class BudgetExhausted extends Error {}
-
-interface Candidate {
-  origin: string;
-  spec: KgSpec;
-  graph: HyperGraph;
-  results: Map<number, ItemResult>; // keyed by position in the shuffled V
-  chars: Map<number, number>; // render-only context size per position (no executor call)
+function shuffleDeterministic<T>(items: readonly T[], rng: RandomGenerator): T[] {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = uniformInt(rng, 0, i);
+    [copy[i], copy[j]] = [copy[j]!, copy[i]!];
+  }
+  return copy;
 }
 
-async function mapLimit<T>(xs: readonly T[], limit: number, fn: (x: T) => Promise<void>): Promise<void> {
-  let next = 0;
-  let failed = false;
-  const worker = async () => {
-    while (!failed && next < xs.length) {
-      try {
-        await fn(xs[next++]!);
-      } catch (e) {
-        failed = true;
-        throw e;
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, xs.length) }, worker));
+export function partitionValidationFolds(
+  validation: readonly LabeledRecord[],
+  seed: number,
+  maxFoldSize = 25,
+): LabeledRecord[][] {
+  const shuffled = shuffleDeterministic(validation, xoroshiro128plus(seed));
+  const kappa = Math.max(1, Math.min(maxFoldSize, Math.floor(shuffled.length / 2)));
+  return R.chunk(shuffled, kappa);
 }
 
-const mean = (xs: readonly number[]): number => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
+export const computeShrunkMean = (scores: readonly number[], popMean: number, n0 = 8): number =>
+  (R.sumBy(scores, (s) => s) + n0 * popMean) / (scores.length + n0);
 
-/**
- * Leakage-free evolutionary search (Alg. C.2).
- *
- * V is partitioned ONCE into folds of κ = min(25, ⌊|V|/2⌋). F0 is the only fold whose
- * failures reach the builder; V_sel = V \ F0 is used solely to rank candidates.
- * A candidate is promoted through rungs (successive halving by early elimination):
- *   1. gate  : m = 10 failure-biased F0 items, Δ ≥ 1 vs the reference parent
- *              (zero-failure parent: Δ ≥ 0 AND strictly smaller rendered context)
- *   2. F0    : the rest of F0, Δ ≥ 0
- *   3. folds : each V_sel fold in turn, Δ ≥ 0
- * Fully evaluated candidates are ranked on V_sel by shrunk mean (n0 = 8), ties broken
- * by smaller rendered context. Cost is counted in executor calls against B = 9·|V|.
- */
-export async function runEvolutionLoop(io: SearchInputs, sc: SearchConfig = {}): Promise<SearchResult> {
-  const cfg = resolveConfig(sc.config);
-  const mode = sc.mode ?? "hypergraph";
-  const multiLabel = sc.multiLabel ?? false;
-  const populationSize = sc.populationSize ?? 4;
-  const concurrency = sc.concurrency ?? 4;
-  const variants = sc.variants ?? 3;
-  const maxStale = sc.maxStaleGenerations ?? 3;
-  const rng = mulberry32(sc.seed ?? 0);
+interface ItemEval {
+  score: number;
+  predicted: string;
+  contextChars: number;
+  goldInContext: boolean;
+}
 
-  // Label inventory visible to the builder excludes labels seen only in V.
-  const builderLabels = [...new Set([...(io.labels ?? []), ...labelsOfTrain(io.train)])];
-  const allLabels = [...new Set([...builderLabels, ...labelsOfTrain(io.val)])];
-  const trainIndices = new Set(io.train.map((t) => t.index));
+function buildFailurePack(
+  f0: readonly LabeledRecord[],
+  evals: Map<number, ItemEval>,
+  cfg: HarnessConfig,
+): FailurePack {
+  const failures = R.pipe(
+    f0,
+    R.map((item) => {
+      const rec = evals.get(item.index);
+      if (!rec || rec.score >= 1) return null;
+      return {
+        index: item.index,
+        text: item.text,
+        gold: item.label,
+        predicted: rec.predicted,
+        score: rec.score,
+        goldInContext: rec.goldInContext,
+      };
+    }),
+    R.filter(R.isNonNullish),
+  );
 
-  const V = shuffle(io.val, rng);
-  if (V.length < 2) throw new Error("validation pool V needs at least 2 items");
-  const kappa = Math.min(cfg.maxFoldSize, Math.floor(V.length / 2));
-  const folds: number[][] = [];
-  for (let i = 0; i < V.length; i += kappa) folds.push(Array.from({ length: Math.min(kappa, V.length - i) }, (_, k) => i + k));
-  if (folds.length > 2 && folds[folds.length - 1]!.length < kappa / 2) folds[folds.length - 2]!.push(...folds.pop()!);
-  const f0 = folds[0]!;
-  const selFolds = folds.slice(1);
-  const sel = selFolds.flat();
-  const all = V.map((_, i) => i);
+  const confusionPairs = R.pipe(
+    failures,
+    R.countBy((f) => `${normalizeLabelValue(f.gold).join(", ")}\0${f.predicted || "<empty>"}`),
+    R.entries(),
+    R.map(([k, count]) => {
+      const [gold = "", predicted = ""] = k.split("\0");
+      return { gold, predicted, count };
+    }),
+    R.sortBy([(p) => p.count, "desc"], [(p) => p.gold, "asc"]),
+    R.take(cfg.maxConfusionPairs),
+  );
 
-  const budget = sc.budget ?? cfg.budgetMultiplier * V.length;
-  let spent = 0;
-  const history: SearchEvent[] = [];
-  const emit = (type: SearchEvent["type"], message: string) => {
-    const e: SearchEvent = { type, message, spent, budget };
-    history.push(e);
-    io.onProgress?.(e);
-  };
+  return { failures: failures.slice(0, cfg.maxFailurePackItems), confusionPairs };
+}
 
-  const seen = new Set<string>();
-  const adopt = (raws: readonly unknown[], origin: string): Candidate[] => {
-    const out: Candidate[] = [];
-    for (const raw of raws) {
-      const { spec } = normalizeSpec(raw, { closedLabels: builderLabels, trainIndices, cfg });
-      const { graph } = compileGraph(spec, io.train, cfg);
-      if (seen.has(graph.specHash)) continue;
-      seen.add(graph.specHash);
-      out.push({ origin, spec, graph, results: new Map(), chars: new Map() });
-    }
-    return out;
-  };
-
-  const contextChars = (c: Candidate, pos: number): number => {
-    let n = c.chars.get(pos);
-    if (n === undefined) {
-      n = render(retrieve(c.graph, V[pos]!.text, { mode, cfg }), cfg).chars;
-      c.chars.set(pos, n);
-    }
-    return n;
-  };
-  const meanChars = (c: Candidate, positions: readonly number[]) => mean(positions.map((p) => contextChars(c, p)));
-
-  const evalOne = async (c: Candidate, pos: number): Promise<void> => {
-    const item = V[pos]!;
-    const rendered = render(retrieve(c.graph, item.text, { mode, cfg }), cfg);
-    c.chars.set(pos, rendered.chars);
-    const raw = await io.executor(buildExecutorPrompt(c.graph, rendered.context, item.text, { multiLabel }), io.signal);
-    const ans = parseExecutorOutput(raw, allLabels);
-    const predicted = multiLabel ? ans.labels : ans.labels.slice(0, 1);
-    const gold = atomicLabels(item.label);
-    c.results.set(pos, {
-      score: scoreAnswer(predicted, gold),
-      predicted,
-      gold,
-      contextChars: rendered.chars,
-      reasoning: ans.reasoning,
-      parsed: ans.parsed,
-    });
-  };
-
-  /** Evaluate missing positions, reserving budget up front; cached results are free. */
-  const evalItems = async (c: Candidate, positions: readonly number[]): Promise<void> => {
-    const todo = positions.filter((p) => !c.results.has(p));
-    const run = todo.slice(0, Math.max(0, Math.min(todo.length, budget - spent)));
-    spent += run.length;
-    await mapLimit(run, concurrency, (p) => evalOne(c, p));
-    if (run.length < todo.length) throw new BudgetExhausted();
-  };
-
-  const score = (c: Candidate, p: number) => c.results.get(p)!.score;
-  const delta = (c: Candidate, ref: Candidate, positions: readonly number[]) =>
-    positions.reduce((s, p) => s + score(c, p) - score(ref, p), 0);
-
-  let prior = 0;
-  const shrunk = (c: Candidate) =>
-    (sel.reduce((s, p) => s + score(c, p), 0) + cfg.shrinkagePseudoCount * prior) / (sel.length + cfg.shrinkagePseudoCount);
-  const summarize = (c: Candidate): SearchCandidateSummary => ({
-    specHash: c.graph.specHash,
-    origin: c.origin,
-    vselMean: mean(sel.map((p) => score(c, p))),
-    vselShrunk: shrunk(c),
-    meanContextChars: meanChars(c, sel),
+function perLabelCredit(
+  f0: readonly LabeledRecord[],
+  evals: Map<number, ItemEval>,
+): Map<string, number> {
+  const pairs = f0.flatMap((item) => {
+    const rec = evals.get(item.index);
+    return rec ? normalizeLabelValue(item.label).map((lbl) => ({ lbl, score: rec.score })) : [];
   });
-  const rankPool = (pool: Candidate[]) =>
-    pool.sort((a, b) => shrunk(b) - shrunk(a) || meanChars(a, sel) - meanChars(b, sel)).splice(populationSize);
+  return new Map(
+    R.entries(R.groupBy(pairs, (p) => p.lbl)).map(([lbl, grp]) => [
+      lbl,
+      R.sumBy(grp, (g) => g.score) / grp.length,
+    ]),
+  );
+}
 
-  const failuresOf = (c: Candidate): FailureItem[] =>
-    f0
-      .filter((p) => score(c, p) < 1)
-      .slice(0, cfg.maxFailurePackItems)
-      .map((p) => {
-        const r = c.results.get(p)!;
-        return { index: V[p]!.index, text: V[p]!.text, gold: r.gold, predicted: r.predicted, reasoning: r.reasoning };
+const pairedDelta = (
+  a: Map<number, ItemEval>,
+  b: Map<number, ItemEval>,
+  ids: readonly number[],
+): number =>
+  R.sumBy(ids, (id) => {
+    const ca = a.get(id);
+    const cb = b.get(id);
+    if (!ca || !cb) return 0;
+    return Math.sign(ca.score - cb.score);
+  });
+
+function updateArchive(
+  full: readonly EvaluatedCandidate[],
+  cache: Map<string, Map<number, ItemEval>>,
+  allIds: readonly number[],
+): EvaluatedCandidate[] {
+  if (!full.length) return [];
+  const uniqueWinners = new Set<string>();
+  for (const id of allIds) {
+    const maxScore = Math.max(...full.map((c) => cache.get(c.specHash)?.get(id)?.score ?? 0));
+    if (maxScore <= 0) continue;
+    const holders = full.filter((c) => (cache.get(c.specHash)?.get(id)?.score ?? 0) === maxScore);
+    if (holders.length === 1) uniqueWinners.add(holders[0]!.specHash);
+  }
+  return uniqueWinners.size ? full.filter((c) => uniqueWinners.has(c.specHash)) : [full[0]!];
+}
+
+function sampleFrontierParent(
+  archive: readonly EvaluatedCandidate[],
+  cache: Map<string, Map<number, ItemEval>>,
+  allIds: readonly number[],
+  rng: RandomGenerator,
+): EvaluatedCandidate {
+  const weights = archive.map(
+    (cand) =>
+      1 +
+      R.sumBy(allIds, (id) => {
+        const s = cache.get(cand.specHash)?.get(id)?.score ?? 0;
+        if (s <= 0) return 0;
+        const otherMax = Math.max(
+          0,
+          ...archive
+            .filter((o) => o !== cand)
+            .map((o) => cache.get(o.specHash)?.get(id)?.score ?? 0),
+        );
+        return s > otherMax ? 2 : s === otherMax ? 1 : 0;
+      }),
+  );
+  let r = uniformFloat64(rng) * R.sumBy(weights, (w) => w);
+  for (let i = 0; i < archive.length; i++) {
+    r -= weights[i]!;
+    if (r <= 0) return archive[i]!;
+  }
+  return archive[archive.length - 1]!;
+}
+
+export interface SearchProgress {
+  spent: number;
+  budget: number;
+  generation: number;
+  message: string;
+}
+
+export interface SearchOptions {
+  trainRecords: readonly LabeledRecord[];
+  validationRecords: readonly LabeledRecord[];
+  closedLabels?: readonly string[];
+  seed?: number;
+  mode?: RetrievalMode;
+  retrievalScorer?: RetrievalScorer;
+  labelFieldName?: string;
+  config?: Partial<HarnessConfig>;
+  builder: BuilderFn;
+  executor: ExecutorFn;
+  scorer: ItemScorer;
+  /** Cancels in-flight executor calls and ends the search with the best fully evaluated candidate. */
+  signal?: AbortSignal;
+  onProgress?: (p: SearchProgress) => void;
+  /** Stop after this many consecutive generations that spend no executor budget (e.g. builder keeps repeating itself). Default 3. */
+  maxStaleGenerations?: number;
+}
+
+export async function runEvolutionarySearch(opts: SearchOptions): Promise<EvolutionResult> {
+  const cfg = resolveConfig(opts.config);
+  const seed = opts.seed ?? 42;
+  const rng = xoroshiro128plus(seed);
+  const folds = partitionValidationFolds(opts.validationRecords, seed, cfg.maxFoldSize);
+  const f0 = folds[0] ?? [];
+  const vSelIds = folds
+    .slice(1)
+    .flat()
+    .map((r) => r.index);
+  const allValIds = opts.validationRecords.map((r) => r.index);
+  const rankIds = vSelIds.length ? vSelIds : allValIds;
+  const budget = cfg.budgetMultiplier * opts.validationRecords.length;
+  const maxStale = opts.maxStaleGenerations ?? 3;
+
+  let spent = 0;
+  let gen = 0;
+  const progress = (message: string) =>
+    opts.onProgress?.({ spent, budget, generation: gen, message });
+  const evalCache = new Map<string, Map<number, ItemEval>>();
+  const indexCache = new Map<string, RetrievalIndex>();
+  const allCands = new Map<string, EvaluatedCandidate>();
+
+  const register = (
+    rawSpec: KgSpec,
+    lineage: EvaluatedCandidate["lineage"],
+  ): EvaluatedCandidate | null => {
+    const spec = normalizeSpec(rawSpec, { closedLabels: opts.closedLabels, config: cfg });
+    const specHash = hashSpec(spec);
+    if (allCands.has(specHash)) return null;
+
+    const cand: EvaluatedCandidate = {
+      specHash,
+      spec,
+      graph: compileSpec(spec, opts.trainRecords, {
+        closedLabels: opts.closedLabels,
+        config: cfg,
+        source: lineage.operator,
+      }),
+      lineage,
+      evaluatedItemIds: new Set(),
+      fullyEvaluated: false,
+      meanContextChars: 0,
+    };
+    allCands.set(specHash, cand);
+    evalCache.set(specHash, new Map());
+    return cand;
+  };
+
+  const evaluate = async (
+    cand: EvaluatedCandidate,
+    items: readonly LabeledRecord[],
+  ): Promise<boolean> => {
+    const map = evalCache.get(cand.specHash)!;
+    const index =
+      indexCache.get(cand.specHash) ?? createRetrievalIndex(cand.graph, opts.retrievalScorer);
+    indexCache.set(cand.specHash, index);
+
+    for (const item of items) {
+      if (map.has(item.index)) continue;
+      if (spent >= budget) return false;
+      const rendered = retrieveAndRender(cand.graph, item.text, {
+        mode: opts.mode,
+        scorer: opts.retrievalScorer,
+        config: cfg,
+        index,
+        goldLabels: normalizeLabelValue(item.label),
+        labelFieldName: opts.labelFieldName,
       });
-
-  const confusionSummary = (c: Candidate): string => {
-    const counts = new Map<string, number>();
-    for (const p of f0) {
-      const r = c.results.get(p)!;
-      if (r.score >= 1) continue;
-      const k = `${r.gold.join("+")} -> ${r.predicted.join("+") || "(no valid answer)"}`;
-      counts.set(k, (counts.get(k) ?? 0) + 1);
+      const raw = await callExecutorWithRetry(
+        opts.executor,
+        formatExecutorPrompt(rendered.context, item.text),
+        {
+          temperature: cfg.executorTemperature,
+          maxTokens: cfg.executorMaxTokens,
+          timeoutMs: cfg.executorTimeoutMs,
+          maxRetries: cfg.executorMaxRetries,
+          signal: opts.signal,
+        },
+      );
+      const parsed = parseExecutorOutput(raw);
+      map.set(item.index, {
+        score: opts.scorer(parsed.finalAnswer, item.label),
+        predicted: parsed.finalAnswer,
+        contextChars: rendered.charCount,
+        goldInContext: rendered.goldLabelInContext,
+      });
+      cand.evaluatedItemIds.add(item.index);
+      spent++;
     }
-    return [...counts]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, cfg.maxConfusionPairs)
-      .map(([k, n]) => `${n}x ${k}`)
-      .join("\n");
+    const vals = Array.from(map.values());
+    cand.meanContextChars = vals.length ? R.sumBy(vals, (v) => v.contextChars) / vals.length : 0;
+    cand.fullyEvaluated = allValIds.every((id) => map.has(id));
+    return true;
   };
 
-  /** Rung ladder; returns null when promoted, else the rejection reason. */
-  const climb = async (c: Candidate, parent: Candidate): Promise<string | null> => {
-    const fails = f0.filter((p) => score(parent, p) < 1);
-    const zeroFail = fails.length === 0;
-    if (zeroFail && meanChars(c, f0) >= meanChars(parent, f0)) return "context did not shrink";
-    const rest = shuffle(f0.filter((p) => !fails.includes(p)), rng);
-    const mini = [...fails, ...rest].slice(0, Math.min(cfg.minibatchSize, f0.length));
-    await evalItems(c, mini);
-    const gate = zeroFail ? 0 : 1;
-    const d = delta(c, parent, mini);
-    if (d < gate) return `gate Δ=${d.toFixed(2)} < ${gate}`;
-    await evalItems(c, f0);
-    if (delta(c, parent, f0) < 0) return "F0 regression";
-    for (const [i, fold] of selFolds.entries()) {
-      await evalItems(c, fold);
-      if (delta(c, parent, fold) < 0) return `fold ${i + 1} regression`;
-    }
-    return null;
+  const popMean = (): number => {
+    const scores = Array.from(evalCache.values()).flatMap((m) =>
+      rankIds.map((id) => m.get(id)?.score).filter(R.isNonNullish),
+    );
+    return scores.length ? R.sumBy(scores, (s) => s) / scores.length : 0;
   };
 
-  const pool: Candidate[] = [];
+  const rankByShrunk = (cands: readonly EvaluatedCandidate[]): EvaluatedCandidate[] => {
+    const pm = popMean();
+    return R.sortBy(
+      cands,
+      [
+        (c) =>
+          computeShrunkMean(
+            rankIds.map((id) => evalCache.get(c.specHash)?.get(id)?.score).filter(R.isNonNullish),
+            pm,
+            cfg.shrinkagePseudoCount,
+          ),
+        "desc",
+      ],
+      [(c) => c.meanContextChars, "asc"],
+    );
+  };
+
+  const full: EvaluatedCandidate[] = [];
+  let archive: EvaluatedCandidate[] = [];
+
   try {
-    // --- initial candidates -------------------------------------------------
-    const initRaw = io.initialSpecs ?? (await io.builder({ kind: "init", train: io.train, labels: builderLabels }, io.signal));
-    for (const c of adopt(initRaw, "init")) {
-      try {
-        await evalItems(c, all);
-      } catch (e) {
-        if (e instanceof BudgetExhausted) break;
-        throw e;
+    // Seed with 2 diverse builds evaluated on all of V
+    for (let d = 0; d < cfg.seedBuilds; d++) {
+      const [spec] = await opts.builder({
+        operator: "build",
+        directiveIndex: d,
+        trainRecords: opts.trainRecords,
+        closedLabels: opts.closedLabels,
+      });
+      const cand = spec
+        ? register(spec, { operator: "build", parentHashes: [], generation: 0 })
+        : null;
+      if (cand && (await evaluate(cand, opts.validationRecords)) && cand.fullyEvaluated) {
+        full.push(cand);
+        progress(`seed build ${d + 1}/${cfg.seedBuilds} evaluated`);
       }
-      pool.push(c);
     }
-    if (!pool.length) throw new Error(`no initial candidate could be evaluated (needs |V| = ${V.length} executor calls, budget ${budget})`);
-    prior = mean(pool.map((c) => mean(sel.map((p) => score(c, p)))));
-    rankPool(pool);
-    emit("init", `${pool.length} initial candidate(s); best V_sel ${summarize(pool[0]!).vselMean.toFixed(3)}`);
 
-    // --- generations --------------------------------------------------------
+    archive = updateArchive(full, evalCache, allValIds);
+    let lastPromoted: EvaluatedCandidate | null = null;
+    let lastRejected = false;
     let stale = 0;
-    for (let gen = 0; gen < (sc.maxGenerations ?? Infinity) && stale < maxStale && !io.signal?.aborted; gen++) {
-      const parent = pool[0]!;
+
+    while (
+      budget - spent >= cfg.minibatchSize &&
+      full.length &&
+      stale < maxStale &&
+      !opts.signal?.aborted
+    ) {
+      gen++;
       const spentBefore = spent;
-      const failures = failuresOf(parent);
-      let cands: Candidate[] = [];
-      try {
-        if (failures.length === 0) {
-          const raws = await io.builder({ kind: "compress", parent: parent.spec, train: io.train, labels: builderLabels, ratios: [0.1, 0.2, 0.3] }, io.signal);
-          cands = adopt(raws, "compress");
-        } else if (pool.length > 1 && rng() < cfg.crossoverProb) {
-          const other = pool[1 + Math.floor(rng() * (pool.length - 1))]!;
-          cands = adopt([crossover(parent.spec, other.spec, rng)], "crossover");
-        } else {
-          const raws = await io.builder(
-            { kind: "mutate", parent: parent.spec, train: io.train, labels: builderLabels, failures, confusionSummary: confusionSummary(parent), variants },
-            io.signal,
-          );
-          cands = adopt(raws, "mutate");
-        }
-      } catch (e) {
-        if (io.signal?.aborted) throw e;
-        emit("builder_error", e instanceof Error ? e.message : String(e));
+      const parent = lastPromoted ?? sampleFrontierParent(archive, evalCache, allValIds, rng);
+      const pack = buildFailurePack(f0, evalCache.get(parent.specHash)!, cfg);
+      const isCompress = pack.failures.length === 0;
+
+      const proposals: Array<{
+        cand: EvaluatedCandidate;
+        ref: EvaluatedCandidate;
+        isCompress: boolean;
+      }> = [];
+      const revs = await opts.builder({
+        operator: isCompress ? "compress" : "mutate",
+        parentSpec: parent.spec,
+        failurePack: isCompress ? undefined : pack,
+        trainRecords: opts.trainRecords,
+        closedLabels: opts.closedLabels,
+      });
+      for (const r of revs.slice(0, 3)) {
+        const c = register(r, {
+          operator: isCompress ? "compress" : "mutate",
+          parentHashes: [parent.specHash],
+          generation: gen,
+        });
+        if (c) proposals.push({ cand: c, ref: parent, isCompress });
       }
 
-      for (const c of cands) {
-        emit("candidate", `${c.origin} ${c.graph.specHash}`);
-        const reason = await climb(c, parent);
-        if (reason) emit("rejected", `${c.origin} ${c.graph.specHash}: ${reason}`);
-        else {
-          pool.push(c);
-          rankPool(pool);
-          emit("promoted", `${c.origin} ${c.graph.specHash}: V_sel ${summarize(c).vselMean.toFixed(3)}`);
+      if (!lastPromoted) {
+        if (archive.length >= 2 && uniformFloat64(rng) < cfg.crossoverProb) {
+          const scoresOnly = new Map(
+            Array.from(evalCache.entries()).map(([h, m]) => [
+              h,
+              new Map(Array.from(m.entries()).map(([k, v]) => [k, v.score])),
+            ]),
+          );
+          const pair = selectLeastOverlappingPair(archive, scoresOnly, allValIds);
+          if (pair) {
+            const [pA, pB] = pair;
+            const stronger = rankByShrunk(pair)[0]!;
+            const child = register(
+              crossoverSpecs(
+                pA.spec,
+                pB.spec,
+                perLabelCredit(f0, evalCache.get(pA.specHash)!),
+                perLabelCredit(f0, evalCache.get(pB.specHash)!),
+                {
+                  closedLabels: opts.closedLabels,
+                  config: cfg,
+                  preferParent: stronger === pA ? "A" : "B",
+                },
+              ),
+              { operator: "crossover", parentHashes: [pA.specHash, pB.specHash], generation: gen },
+            );
+            if (child) proposals.push({ cand: child, ref: stronger, isCompress: false });
+          }
+        }
+
+        if (lastRejected) {
+          const [fresh] = await opts.builder({
+            operator: "build",
+            directiveIndex: gen % 4,
+            trainRecords: opts.trainRecords,
+            closedLabels: opts.closedLabels,
+          });
+          const c = fresh
+            ? register(fresh, { operator: "build", parentHashes: [], generation: gen })
+            : null;
+          if (c) proposals.push({ cand: c, ref: rankByShrunk(full)[0]!, isCompress: false });
         }
       }
+
+      // Screen on failure-biased m-item minibatch
+      const survivors: Array<{ cand: EvaluatedCandidate; ref: EvaluatedCandidate; delta: number }> =
+        [];
+      for (const p of proposals) {
+        if (budget - spent < cfg.minibatchSize) break;
+        const refEval = evalCache.get(p.ref.specHash)!;
+        const mini = [
+          ...f0.filter((i) => (refEval.get(i.index)?.score ?? 0) < 1),
+          ...f0.filter((i) => (refEval.get(i.index)?.score ?? 0) >= 1),
+        ].slice(0, cfg.minibatchSize);
+        if (!(await evaluate(p.cand, mini))) break;
+
+        const delta = pairedDelta(
+          evalCache.get(p.cand.specHash)!,
+          refEval,
+          mini.map((i) => i.index),
+        );
+        if (
+          delta >= 1 ||
+          (p.isCompress && delta >= 0 && p.cand.meanContextChars < p.ref.meanContextChars)
+        ) {
+          survivors.push({ cand: p.cand, ref: p.ref, delta });
+        }
+      }
+
+      const best = R.first(
+        R.sortBy(survivors, [(s) => s.delta, "desc"], [(s) => s.cand.meanContextChars, "asc"]),
+      );
+      let promoted: EvaluatedCandidate | null = null;
+      if (best) {
+        const refEval = evalCache.get(best.ref.specHash)!;
+        const climbed: number[] = [];
+        let alive = true;
+        for (const fold of folds) {
+          if (!(await evaluate(best.cand, fold))) {
+            alive = false;
+            break;
+          }
+          climbed.push(...fold.map((i) => i.index));
+          if (pairedDelta(evalCache.get(best.cand.specHash)!, refEval, climbed) < 0) {
+            alive = false;
+            break;
+          }
+        }
+        if (alive && best.cand.fullyEvaluated) {
+          full.push(best.cand);
+          archive = updateArchive(full, evalCache, allValIds);
+          promoted = best.cand;
+        }
+      }
+      lastPromoted = promoted;
+      lastRejected = promoted === null;
       stale = spent === spentBefore ? stale + 1 : 0;
+      progress(
+        promoted
+          ? `promoted ${promoted.lineage.operator} ${promoted.specHash.slice(0, 8)}`
+          : "no promotion",
+      );
+    }
+
+    // Spend leftover budget to complete the top partially evaluated candidate
+    const topPartial = R.first(
+      rankByShrunk(
+        Array.from(allCands.values()).filter(
+          (c) => !c.fullyEvaluated && c.evaluatedItemIds.size > 0,
+        ),
+      ),
+    );
+    if (
+      topPartial &&
+      opts.validationRecords.length - topPartial.evaluatedItemIds.size <= budget - spent
+    ) {
+      if ((await evaluate(topPartial, opts.validationRecords)) && topPartial.fullyEvaluated) {
+        full.push(topPartial);
+        archive = updateArchive(full, evalCache, allValIds);
+      }
     }
   } catch (e) {
-    if (!(e instanceof BudgetExhausted) && !io.signal?.aborted) throw e;
+    // Cancellation ends the search with whatever is fully evaluated; anything else is a real failure.
+    if (!opts.signal?.aborted) throw e;
   }
-  if (!pool.length) throw new Error("search aborted before any candidate was evaluated");
-  emit("done", `spent ${spent}/${budget}`);
 
-  const best = pool[0]!;
+  if (!full.length) {
+    throw new Error(
+      `no candidate was fully evaluated (needs |V| = ${opts.validationRecords.length} executor calls, budget ${budget}); the builder may have returned no valid spec`,
+    );
+  }
+  const winner = rankByShrunk(full)[0]!;
+  const wMap = evalCache.get(winner.specHash)!;
   return {
-    best: { spec: best.spec, graph: best.graph, summary: summarize(best) },
-    pool: pool.map(summarize),
-    history,
-    spent,
+    winner,
+    winnerSelectionScore: computeShrunkMean(
+      rankIds.map((id) => wMap.get(id)?.score ?? 0),
+      popMean(),
+      cfg.shrinkagePseudoCount,
+    ),
+    winnerRawValScore:
+      R.sumBy(allValIds, (id) => wMap.get(id)?.score ?? 0) / Math.max(1, allValIds.length),
+    archive,
+    candidatesEvaluated: allCands.size,
+    spentEvaluations: spent,
     budget,
-    folds: { f0: f0.length, vsel: sel.length, kappa },
+  };
+}
+
+/** Appendix A.2: Prequential streaming online variant (revises every 10 items). */
+export async function runOnlineStream(opts: {
+  stream: readonly LabeledRecord[];
+  closedLabels?: readonly string[];
+  retrievalScorer?: RetrievalScorer;
+  labelFieldName?: string;
+  config?: Partial<HarnessConfig>;
+  builder: BuilderFn;
+  executor: ExecutorFn;
+  scorer: ItemScorer;
+}): Promise<{
+  meanScore: number;
+  meanContextChars: number;
+  predictions: Array<{ index: number; predicted: string; score: number; contextChars: number }>;
+  finalGraph: LeviGraph;
+  finalSpec: KgSpec;
+}> {
+  const cfg = resolveConfig(opts.config);
+  let spec: KgSpec = { labels: {}, exemplars: [], rules: [] };
+  const observed: LabeledRecord[] = [];
+  let graph = compileSpec(spec, observed, {
+    closedLabels: opts.closedLabels,
+    config: cfg,
+    source: "online:init",
+    split: "stream",
+  });
+  const history = new Map<number, ItemEval>();
+  const predictions: Array<{
+    index: number;
+    predicted: string;
+    score: number;
+    contextChars: number;
+  }> = [];
+
+  for (let i = 0; i < opts.stream.length; i++) {
+    const item = opts.stream[i]!;
+    const rendered = retrieveAndRender(graph, item.text, {
+      scorer: opts.retrievalScorer,
+      config: cfg,
+      goldLabels: normalizeLabelValue(item.label),
+      labelFieldName: opts.labelFieldName,
+    });
+    const raw = await callExecutorWithRetry(
+      opts.executor,
+      formatExecutorPrompt(rendered.context, item.text),
+      {
+        temperature: cfg.executorTemperature,
+        maxTokens: cfg.executorMaxTokens,
+        timeoutMs: cfg.executorTimeoutMs,
+        maxRetries: cfg.executorMaxRetries,
+      },
+    );
+    const parsed = parseExecutorOutput(raw);
+    const score = opts.scorer(parsed.finalAnswer, item.label);
+
+    predictions.push({
+      index: item.index,
+      predicted: parsed.finalAnswer,
+      score,
+      contextChars: rendered.charCount,
+    });
+    history.set(item.index, {
+      score,
+      predicted: parsed.finalAnswer,
+      contextChars: rendered.charCount,
+      goldInContext: rendered.goldLabelInContext,
+    });
+
+    observed.push(item);
+    graph = addOnlineExample(graph, item);
+
+    if ((i + 1) % cfg.onlineRevisionInterval === 0 && i + 1 < opts.stream.length) {
+      const [rev] = await opts.builder({
+        operator: observed.length === cfg.onlineRevisionInterval ? "build" : "mutate",
+        parentSpec: spec,
+        failurePack: buildFailurePack(observed, history, cfg),
+        trainRecords: observed,
+        closedLabels: opts.closedLabels,
+      });
+      if (rev) {
+        spec = normalizeSpec(rev, { closedLabels: opts.closedLabels, config: cfg });
+        graph = compileSpec(spec, observed, {
+          closedLabels: opts.closedLabels,
+          config: cfg,
+          source: `online:step_${i + 1}`,
+          split: "stream",
+        });
+      }
+    }
+  }
+
+  return {
+    meanScore: R.sumBy(predictions, (p) => p.score) / Math.max(1, predictions.length),
+    meanContextChars: R.sumBy(predictions, (p) => p.contextChars) / Math.max(1, predictions.length),
+    predictions,
+    finalGraph: graph,
+    finalSpec: spec,
   };
 }

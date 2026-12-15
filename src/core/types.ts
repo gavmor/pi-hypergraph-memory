@@ -1,9 +1,7 @@
-/**
- * Shared types and the single immutable constants table for the HarnessKG kernel.
- * No Pi imports anywhere under src/core.
- */
+import type { UndirectedGraph } from "graphology";
+import type { SerializedGraph } from "graphology-types";
 
-export const DEFAULTS = Object.freeze({
+export const DEFAULTS = {
   // Table C.2: Specification caps
   maxCuesPerLabel: 12,
   maxCueChars: 200,
@@ -32,241 +30,179 @@ export const DEFAULTS = Object.freeze({
   candidateLabelsExpanded: 2,
   maxBoundaryCases: 4,
   confusionDensityThreshold: 0.5,
+  recencyHalfLife: 30,
 
-  // Section 3.4 & C.5: Search constants
+  // Section 3.4 & C.5: Search & executor constants
   minibatchSize: 10,
   maxFoldSize: 25,
   crossoverProb: 0.6,
   shrinkagePseudoCount: 8,
   maxFailurePackItems: 40,
   maxConfusionPairs: 20,
-  budgetMultiplier: 9, // B = 9 * |V|
-} as const);
+  budgetMultiplier: 9,
+  seedBuilds: 2,
+  onlineRevisionInterval: 10,
+  executorTemperature: 0,
+  executorMaxTokens: 16_384,
+  executorTimeoutMs: 600_000,
+  executorMaxRetries: 10,
+} as const;
 
-/** Mutable-shaped view of DEFAULTS; ablations pass a Partial<Config> override. */
-export type Config = { -readonly [K in keyof typeof DEFAULTS]: number };
+export type HarnessConfig = { -readonly [K in keyof typeof DEFAULTS]: number };
+export const resolveConfig = (overrides?: Partial<HarnessConfig>): HarnessConfig => ({
+  ...DEFAULTS,
+  ...overrides,
+});
 
-export function resolveConfig(overrides: Partial<Config> = {}): Config {
-  return { ...DEFAULTS, ...overrides };
-}
-
-/** Retrieval ablations: full hypergraph, flat (no traversal/boundary), binarized hyperedges. */
-export type RetrievalMode = "hypergraph" | "flat" | "binarized";
-
-// ---------------------------------------------------------------------------
-// Spec σ
-// ---------------------------------------------------------------------------
-
-export interface TrainingRecord {
+export type LabelValue = string | string[];
+export interface LabeledRecord {
   index: number;
   text: string;
-  label: string | string[]; // string[] for multi-label tasks like LawBench
+  label: LabelValue;
+}
+
+export interface DistinguishRule {
+  against: string;
+  rule: string;
+}
+
+export interface LabelSpecBlock {
+  cues: string[];
+  distinguish: DistinguishRule[];
 }
 
 export interface KgSpec {
-  labels: Record<
-    string,
-    {
-      cues: string[];
-      distinguish: Array<{ against: string; rule: string }>;
-    }
-  >;
-  exemplars: number[]; // Indices into train.jsonl; compiler binds true training label
+  labels: Record<string, LabelSpecBlock>;
+  exemplars: number[];
   rules: string[];
 }
-
-// ---------------------------------------------------------------------------
-// Graph G
-// ---------------------------------------------------------------------------
 
 export type NodeType = "label" | "concept" | "error_pattern" | "example" | "lesson";
 export type EdgeType = "supports_label" | "confusion_cluster";
+export type RetrievalMode = "hypergraph" | "flat" | "binarized";
+export type RetrievalScorer = "idf-jaccard" | "bm25";
 
-export interface GraphNode {
-  id: string;
-  type: NodeType;
+export type EntityNodeAttr = {
+  kind: "entity";
+  nodeType: NodeType;
   text: string;
-  meta?: Record<string, unknown>;
-}
+  trainIndex?: number;
+  rawText?: string;
+  labels?: string[];
+};
 
-export interface GraphEdge {
-  id: string;
-  type: EdgeType;
-  nodes: string[]; // n-ary participant node IDs
+export type HyperEdgeNodeAttr = {
+  kind: "hyperedge";
+  edgeType: EdgeType;
   confidence: number;
   frequency: number;
-  age: number; // 0 for offline compiled graphs
+  age: number;
   source: string;
-}
+  split?: string;
+};
 
-export interface HyperGraph {
+export type LeviNodeAttr = EntityNodeAttr | HyperEdgeNodeAttr;
+export type LeviGraphAttr = {
   specHash: string;
   sharedPrefix: string;
   sharedSuffix: string;
-  nodes: Record<string, GraphNode>;
-  edges: GraphEdge[];
-}
+};
 
-// ---------------------------------------------------------------------------
-// Retrieval / rendering
-// ---------------------------------------------------------------------------
+export type LeviGraph = UndirectedGraph<LeviNodeAttr, Record<string, never>, LeviGraphAttr>;
+export type SerializedHyperGraph = SerializedGraph<
+  LeviNodeAttr,
+  Record<string, never>,
+  LeviGraphAttr
+>;
 
-export interface RetrievedExample {
+export interface ScoredId {
   id: string;
-  text: string; // affix-stripped
-  labels: string[];
-  similarity: number;
+  score: number;
 }
 
 export interface BoundaryCase {
-  label: string; // the candidate label the query resembles
-  against: string; // the look-alike's label
-  rule: string;
-  exampleId: string;
-  text: string;
-  similarity: number;
+  sourceLabel: string;
+  alternativeLabel: string;
+  ruleText: string;
+  exemplarId: string | null;
+  confidence: number;
 }
 
-export interface Retrieval {
-  /** Examples ordered by DESCENDING similarity (renderer admits in this order, displays ascending). */
-  examples: RetrievedExample[];
-  guide: Array<{ label: string; cues: string[] }>;
-  rules: string[];
-  boundary: BoundaryCase[];
-  trace: RetrievalTrace;
-}
-
-export interface RetrievalTrace {
-  mode: RetrievalMode;
+export interface RetrievalResult {
   strippedQuery: string;
-  candidateLabels: Array<{ label: string; score: number }>;
+  mode: RetrievalMode;
+  traversalUsed: boolean;
   confusionDensity: number;
-  traversal: {
-    ran: boolean;
-    skipped?: string;
-    hops: Array<{ hop: number; cap: number; admitted: number }>;
-    edges: string[];
-  };
+  selectedExemplars: ScoredId[];
+  traversedExemplars: ScoredId[];
+  boundaryCases: BoundaryCase[];
+  rankedLabelIds: ScoredId[];
+  traversedHyperedgeIds: string[];
+  lessonIds: string[];
 }
 
-export interface RenderedBlock {
-  name: "guide" | "rules" | "examples" | "boundary";
-  offered: number;
-  admitted: number;
-  chars: number;
-}
-
-export interface Rendered {
+export interface RenderedContext {
   context: string;
-  chars: number;
-  blocks: RenderedBlock[];
+  charCount: number;
+  playbookCharCount: number;
+  admittedLabels: string[];
+  admittedExemplarIndices: number[];
+  admittedBoundaryLabels: string[];
+  traversalUsed: boolean;
+  goldLabelInContext: boolean;
 }
 
-// ---------------------------------------------------------------------------
-// Eval / search
-// ---------------------------------------------------------------------------
+export interface ExecutorCallOptions {
+  temperature: number;
+  maxTokens: number;
+  timeoutMs: number;
+  maxRetries: number;
+  signal?: AbortSignal;
+}
 
-/** One model call. Implementations MUST be deterministic-as-possible (temperature 0). */
-export type ExecutorFn = (prompt: string, signal?: AbortSignal) => Promise<string>;
+export type ExecutorFn = (prompt: string, options: ExecutorCallOptions) => Promise<string>;
+export type ItemScorer = (predicted: string, gold: LabelValue) => number;
 
 export interface FailureItem {
   index: number;
   text: string;
-  gold: string[];
-  predicted: string[];
-  reasoning?: string;
+  gold: LabelValue;
+  predicted: string;
+  score: number;
+  goldInContext: boolean;
 }
 
-export type BuilderRequest =
-  | { kind: "init"; train: TrainingRecord[]; labels: string[] }
-  | {
-      kind: "mutate";
-      parent: KgSpec;
-      train: TrainingRecord[];
-      labels: string[];
-      /** F0 failures only. V_sel never reaches the builder. */
-      failures: FailureItem[];
-      confusionSummary: string;
-      variants: number;
-    }
-  | {
-      kind: "compress";
-      parent: KgSpec;
-      train: TrainingRecord[];
-      labels: string[];
-      /** Fractions the rendered context should shrink by, e.g. [0.1, 0.2, 0.3]. */
-      ratios: number[];
-    };
-
-/** Returns raw (unnormalized) specs; the kernel normalizes and caps them. */
-export type BuilderFn = (req: BuilderRequest, signal?: AbortSignal) => Promise<unknown[]>;
-
-export interface ItemResult {
-  score: number; // [0,1]; exact match for single-label, set-F1 for multi-label
-  predicted: string[];
-  gold: string[];
-  contextChars: number;
-  reasoning?: string;
-  parsed: boolean;
+export interface FailurePack {
+  failures: FailureItem[];
+  confusionPairs: Array<{ gold: string; predicted: string; count: number }>;
 }
 
-export interface SearchConfig {
-  seed?: number;
-  /** Executor-call budget; default budgetMultiplier * |V|. */
-  budget?: number;
-  mode?: RetrievalMode;
-  multiLabel?: boolean;
-  /** Max pool size kept between generations. Default 4. */
-  populationSize?: number;
-  /** Parallel executor calls. Default 4. */
-  concurrency?: number;
-  /** Variants requested per mutation. Default 3. */
-  variants?: number;
-  /** Stop after this many consecutive generations without any novel candidate. Default 3. */
-  maxStaleGenerations?: number;
-  maxGenerations?: number;
-  /** Constant overrides for ablations. */
-  config?: Partial<Config>;
-}
+export type BuilderOperator = "build" | "mutate" | "compress";
+export type BuilderFn = (req: {
+  operator: BuilderOperator;
+  directiveIndex?: number;
+  parentSpec?: KgSpec;
+  failurePack?: FailurePack;
+  trainRecords: readonly LabeledRecord[];
+  closedLabels?: readonly string[];
+}) => Promise<KgSpec[]>;
 
-export interface SearchInputs {
-  train: TrainingRecord[];
-  /** Validation pool V; split once into F0 (builder-visible failures) and V_sel (ranking only). */
-  val: TrainingRecord[];
-  /** Closed label inventory; defaults to labels seen in train. */
-  labels?: string[];
-  executor: ExecutorFn;
-  builder: BuilderFn;
-  /** Optional pre-authored raw specs used instead of an init builder call. */
-  initialSpecs?: unknown[];
-  signal?: AbortSignal;
-  onProgress?: (event: SearchEvent) => void;
-}
-
-export interface SearchEvent {
-  type: "init" | "candidate" | "promoted" | "rejected" | "builder_error" | "done";
-  message: string;
-  spent: number;
-  budget: number;
-}
-
-export interface SearchCandidateSummary {
+export interface EvaluatedCandidate {
   specHash: string;
-  origin: string;
-  vselMean: number;
-  vselShrunk: number;
+  spec: KgSpec;
+  graph: LeviGraph;
+  lineage: { operator: BuilderOperator | "crossover"; parentHashes: string[]; generation: number };
+  evaluatedItemIds: Set<number>;
+  fullyEvaluated: boolean;
   meanContextChars: number;
 }
 
-export interface SearchResult {
-  best: { spec: KgSpec; graph: HyperGraph; summary: SearchCandidateSummary };
-  pool: SearchCandidateSummary[];
-  history: SearchEvent[];
-  spent: number;
+export interface EvolutionResult {
+  winner: EvaluatedCandidate;
+  winnerSelectionScore: number;
+  winnerRawValScore: number;
+  archive: EvaluatedCandidate[];
+  candidatesEvaluated: number;
+  spentEvaluations: number;
   budget: number;
-  folds: { f0: number; vsel: number; kappa: number };
-}
-
-export function atomicLabels(label: string | string[]): string[] {
-  return Array.isArray(label) ? label : [label];
 }

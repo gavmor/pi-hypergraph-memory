@@ -4,12 +4,30 @@ import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-c
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { compileSpec, loadGraph, readJsonl, readLabels, retrieveAndRender, writeJson } from "../src/core/io.js";
-import { render } from "../src/core/renderer.js";
-import { retrieve } from "../src/core/retriever.js";
-import { runEvolutionLoop } from "../src/core/search.js";
-import type { SearchConfig } from "../src/core/types.js";
+import { serializeHypergraph } from "../src/core/compiler.js";
+import {
+  exactLabelScorer,
+  exactSetScorer,
+  multiLabelAtomicF1Scorer,
+} from "../src/core/executor.js";
+import {
+  compileSpecFile,
+  loadFrozen,
+  readJsonl,
+  readLabels,
+  renderFrozen,
+  writeJson,
+} from "../src/core/io.js";
+import { retrieveAndRender } from "../src/core/renderer.js";
+import { runEvolutionarySearch } from "../src/core/search.js";
+import type { HarnessConfig, RetrievalMode, RetrievalScorer } from "../src/core/types.js";
 import { createExecutor, createPiCliBuilder } from "./pi-bridge.js";
+
+const SCORERS = {
+  exact: exactLabelScorer,
+  set: exactSetScorer,
+  f1: multiLabelAtomicF1Scorer,
+} as const;
 
 interface HarnessState {
   activeGraphPath: string | null;
@@ -27,13 +45,23 @@ interface EvolveConfig {
   executorModel: string; // "provider/model-id": frozen executor scoring candidates
   builderModel?: string; // pi --model pattern for headless builder turns
   taskFamily?: "discriminative" | "generative" | "lawbench";
-  search?: SearchConfig;
+  search?: {
+    seed?: number;
+    mode?: RetrievalMode;
+    retrievalScorer?: RetrievalScorer;
+    labelFieldName?: string;
+    /** exact: single label; set: exact label set; f1: atomic-label F1 (multi-label). Default exact. */
+    scoring?: keyof typeof SCORERS;
+    /** Constant overrides for ablations. */
+    config?: Partial<HarnessConfig>;
+  };
 }
 
 function parseEvolveConfig(raw: unknown): EvolveConfig {
   if (!raw || typeof raw !== "object") throw new Error("config must be a JSON object");
   for (const k of ["trainPath", "valPath", "outDir", "executorModel"]) {
-    if (!(k in raw) || typeof (raw as Record<string, unknown>)[k] !== "string") throw new Error(`config.${k} must be a string`);
+    if (!(k in raw) || typeof (raw as Record<string, unknown>)[k] !== "string")
+      throw new Error(`config.${k} must be a string`);
   }
   return raw as EvolveConfig;
 }
@@ -46,53 +74,69 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
   let state: HarnessState = { activeGraphPath: null, lockedPaths: [] };
 
   const persist = () => pi.appendEntry(STATE_TYPE, state);
-  const isLocked = (target: string) => state.lockedPaths.some((p) => target === p || target.startsWith(p + sep));
+  const isLocked = (target: string) =>
+    state.lockedPaths.some((p) => target === p || target.startsWith(p + sep));
 
   pi.on("session_start", async (_event, ctx) => {
     for (const entry of ctx.sessionManager.getEntries()) {
-      if (entry.type === "custom" && entry.customType === STATE_TYPE) state = entry.data as HarnessState;
+      if (entry.type === "custom" && entry.customType === STATE_TYPE)
+        state = entry.data as HarnessState;
     }
-    ctx.ui.setStatus("harnesskg", state.activeGraphPath ? `KG: ${state.activeGraphPath}` : undefined);
+    ctx.ui.setStatus(
+      "harnesskg",
+      state.activeGraphPath ? `KG: ${state.activeGraphPath}` : undefined,
+    );
   });
 
   // 1. Hard leakage guard: builder turns cannot inspect V_sel or test splits.
   pi.on("tool_call", async (event, ctx) => {
     if (state.lockedPaths.length === 0) return;
-    const block = (what: string) => ({ block: true, reason: `HarnessKG leakage guard: ${what} blocked; V_sel and test splits are hidden from the builder.` });
+    const block = (what: string) => ({
+      block: true,
+      reason: `HarnessKG leakage guard: ${what} blocked; V_sel and test splits are hidden from the builder.`,
+    });
 
     if (isToolCallEventType("bash", event)) {
       const cmd = event.input.command ?? "";
-      if (state.lockedPaths.some((p) => cmd.includes(p)) || BASH_FALLBACK.test(cmd)) return block("bash access to V_sel/test files");
+      if (state.lockedPaths.some((p) => cmd.includes(p)) || BASH_FALLBACK.test(cmd))
+        return block("bash access to V_sel/test files");
       return;
     }
     if (PATH_TOOLS.has(event.toolName)) {
       const path = "path" in event.input ? event.input.path : undefined;
-      if (typeof path === "string" && isLocked(resolve(ctx.cwd, path))) return block(`${event.toolName} of ${path}`);
+      if (typeof path === "string" && isLocked(resolve(ctx.cwd, path)))
+        return block(`${event.toolName} of ${path}`);
     }
   });
 
   // 2. Native frozen-memory serving: retrieve + render for each user prompt, append to the system prompt.
   pi.on("before_agent_start", async (event) => {
     if (!state.activeGraphPath || event.messageType !== "user" || !event.prompt) return;
-    const rendered = render(retrieve(await loadGraph(state.activeGraphPath), event.prompt));
+    const { graph, index } = await loadFrozen(state.activeGraphPath);
+    const rendered = retrieveAndRender(graph, event.prompt, { index });
     if (!rendered.context) return;
-    return { systemPrompt: `${event.systemPrompt}\n\n# Frozen HarnessKG memory\n\n${rendered.context}` };
+    return {
+      systemPrompt: `${event.systemPrompt}\n\n# Frozen HarnessKG memory\n\n${rendered.context}`,
+    };
   });
 
   // 3. Tools exposed to the Pi agent
   pi.registerTool({
     name: "harnesskg_compile",
     label: "Compile HarnessKG Spec",
-    description: "Normalize and deterministically compile kg_spec.json + train.jsonl into a hypergraph JSON artifact.",
+    description:
+      "Normalize and deterministically compile kg_spec.json + train.jsonl into a hypergraph JSON artifact.",
     parameters: Type.Object({
       specPath: Type.String({ description: "Path to kg_spec.json" }),
       trainPath: Type.String({ description: "Path to train.jsonl" }),
       outPath: Type.String({ description: "Output path for compiled graph.json" }),
-      closedLabelsPath: Type.Optional(Type.String({ description: "Optional labels.txt for closed-set canonicalization" })),
+      closedLabelsPath: Type.Optional(
+        Type.String({ description: "Optional labels.txt for closed-set canonicalization" }),
+      ),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       const abs = (p: string) => resolve(ctx.cwd, p);
-      const stats = await compileSpec({
+      const stats = await compileSpecFile({
         specPath: abs(params.specPath),
         trainPath: abs(params.trainPath),
         outPath: abs(params.outPath),
@@ -105,16 +149,22 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: "harnesskg_render",
     label: "Render HarnessKG Context",
-    description: "Run deterministic retrieval + rendering (Alg. C.1) for a query against a compiled graph.json.",
+    description:
+      "Run deterministic retrieval + rendering (Alg. C.1) for a query against a compiled graph.json.",
     parameters: Type.Object({
       graphPath: Type.String(),
       query: Type.String(),
       mode: Type.Optional(StringEnum(["hypergraph", "flat", "binarized"] as const)),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
-      const mode = params.mode === "flat" || params.mode === "binarized" ? params.mode : "hypergraph";
-      const rendered = await retrieveAndRender(resolve(ctx.cwd, params.graphPath), params.query, mode);
-      return { content: [{ type: "text", text: rendered.context }], details: rendered.trace };
+      const mode =
+        params.mode === "flat" || params.mode === "binarized" ? params.mode : "hypergraph";
+      const { context, ...details } = await renderFrozen(
+        resolve(ctx.cwd, params.graphPath),
+        params.query,
+        mode,
+      );
+      return { content: [{ type: "text", text: context }], details };
     },
   });
 
@@ -137,7 +187,7 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
       const path = resolve(ctx.cwd, args.trim());
       if (!args.trim()) return ctx.ui.notify("Usage: /hkg-freeze <graph.json>", "warning");
       try {
-        await loadGraph(path);
+        await loadFrozen(path);
       } catch (e) {
         return ctx.ui.notify(`Cannot load ${path}: ${e instanceof Error ? e.message : e}`, "error");
       }
@@ -161,8 +211,12 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
   pi.registerCommand("hkg-lock", {
     description: "Hide V_sel/test paths from tools this session: /hkg-lock <path>...",
     handler: async (args, ctx) => {
-      const paths = args.split(/\s+/).filter(Boolean).map((p) => resolve(ctx.cwd, p));
-      if (!paths.length) return ctx.ui.notify(`Locked: ${state.lockedPaths.join(", ") || "(none)"}`, "info");
+      const paths = args
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((p) => resolve(ctx.cwd, p));
+      if (!paths.length)
+        return ctx.ui.notify(`Locked: ${state.lockedPaths.join(", ") || "(none)"}`, "info");
       state = { ...state, lockedPaths: [...new Set([...state.lockedPaths, ...paths])] };
       persist();
       ctx.ui.notify(`Leakage guard locked ${paths.length} path(s)`, "info");
@@ -187,36 +241,60 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
       const abs = (p: string) => resolve(base, p);
       const outDir = abs(cfg.outDir);
       // V_sel / test stay hidden from any agent turn while the search runs.
-      state = { ...state, lockedPaths: [...new Set([...priorLocks, abs(cfg.valPath), ...(cfg.testPath ? [abs(cfg.testPath)] : [])])] };
+      state = {
+        ...state,
+        lockedPaths: [
+          ...new Set([
+            ...priorLocks,
+            abs(cfg.valPath),
+            ...(cfg.testPath ? [abs(cfg.testPath)] : []),
+          ]),
+        ],
+      };
 
       const [train, val, labels] = await Promise.all([
         readJsonl(abs(cfg.trainPath)),
         readJsonl(abs(cfg.valPath)),
         cfg.labelsPath ? readLabels(abs(cfg.labelsPath)) : Promise.resolve(undefined),
       ]);
-      const result = await runEvolutionLoop(
-        {
-          train,
-          val,
-          ...(labels ? { labels } : {}),
-          executor: createExecutor(ctx, cfg.executorModel),
-          builder: createPiCliBuilder(pi, {
-            workRoot: resolve(outDir, "work"),
-            dataset: cfg.dataset ?? "dataset",
-            executorModel: cfg.executorModel,
-            builderModel: cfg.builderModel,
-            taskFamily: cfg.taskFamily,
-          }),
-          onProgress: (e) => status(`HKG ${e.spent}/${e.budget}: ${e.message}`),
-        },
-        cfg.search ?? {},
-      );
+      const s = cfg.search ?? {};
+      const result = await runEvolutionarySearch({
+        trainRecords: train,
+        validationRecords: val,
+        ...(labels ? { closedLabels: labels } : {}),
+        ...(s.seed !== undefined ? { seed: s.seed } : {}),
+        ...(s.mode ? { mode: s.mode } : {}),
+        ...(s.retrievalScorer ? { retrievalScorer: s.retrievalScorer } : {}),
+        ...(s.labelFieldName ? { labelFieldName: s.labelFieldName } : {}),
+        ...(s.config ? { config: s.config } : {}),
+        scorer: SCORERS[s.scoring ?? "exact"],
+        executor: createExecutor(ctx, cfg.executorModel),
+        builder: createPiCliBuilder(pi, {
+          workRoot: resolve(outDir, "work"),
+          dataset: cfg.dataset ?? "dataset",
+          executorModel: cfg.executorModel,
+          builderModel: cfg.builderModel,
+          taskFamily: cfg.taskFamily,
+        }),
+        onProgress: (p) => status(`HKG gen ${p.generation} ${p.spent}/${p.budget}: ${p.message}`),
+      });
 
-      await writeJson(resolve(outDir, "kg_spec.json"), result.best.spec);
-      await writeJson(resolve(outDir, "graph.json"), result.best.graph);
-      await writeJson(resolve(outDir, "search_result.json"), { ...result, best: result.best.summary });
+      const { winner } = result;
+      await writeJson(resolve(outDir, "kg_spec.json"), winner.spec);
+      await writeJson(resolve(outDir, "graph.json"), serializeHypergraph(winner.graph));
+      await writeJson(resolve(outDir, "search_result.json"), {
+        specHash: winner.specHash,
+        lineage: winner.lineage,
+        selectionScore: result.winnerSelectionScore,
+        rawValScore: result.winnerRawValScore,
+        meanContextChars: winner.meanContextChars,
+        candidatesEvaluated: result.candidatesEvaluated,
+        spentEvaluations: result.spentEvaluations,
+        budget: result.budget,
+        archive: result.archive.map((c) => ({ specHash: c.specHash, lineage: c.lineage })),
+      });
       ctx.ui.notify(
-        `HarnessKG search done: V_sel ${result.best.summary.vselMean.toFixed(3)} in ${result.spent}/${result.budget} calls -> ${resolve(outDir, "graph.json")}`,
+        `HarnessKG search done: selection ${result.winnerSelectionScore.toFixed(3)} (raw ${result.winnerRawValScore.toFixed(3)}) in ${result.spentEvaluations}/${result.budget} calls -> ${resolve(outDir, "graph.json")}`,
         "info",
       );
     } catch (e) {

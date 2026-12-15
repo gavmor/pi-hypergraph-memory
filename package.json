@@ -2,34 +2,67 @@
   "name": "pi-hypergraph-memory",
   "version": "0.1.0",
   "description": "HarnessKG hypergraph memory for Pi: deterministic kernel, leakage-guarded builder, frozen-memory serving.",
+  "keywords": [
+    "pi-package"
+  ],
+  "files": [
+    "src",
+    "extensions",
+    "skills",
+    "prompts",
+    "CHANGELOG.md"
+  ],
   "type": "module",
-  "keywords": ["pi-package"],
-  "files": ["src", "extensions", "skills", "prompts", "CHANGELOG.md"],
-  "pi": {
-    "extensions": ["./extensions/harnesskg.ts"],
-    "skills": ["./skills"],
-    "prompts": ["./prompts/*.md"],
-    "changelogPath": "./CHANGELOG.md"
-  },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test",
+    "lint": "oxlint",
+    "fmt": "oxfmt",
+    "prepare": "lefthook install"
   },
-  "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-agent-core": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*",
-    "typebox": "*"
+  "dependencies": {
+    "cockatiel": "^3.2.1",
+    "graphology": "^0.26.0",
+    "json-canonicalize": "^2.0.0",
+    "jsonrepair": "^3.12.0",
+    "minisearch": "^7.2.0",
+    "n-gram": "^2.0.1",
+    "pure-rand": "^8.4.2",
+    "remeda": "^2.20.0",
+    "stopword": "^3.1.5",
+    "zod": "^3.24.0"
   },
-  "dependencies": {},
   "devDependencies": {
     "@earendil-works/pi-agent-core": "^1.10.0",
     "@earendil-works/pi-ai": "^1.10.0",
     "@earendil-works/pi-coding-agent": "^1.10.0",
     "@earendil-works/pi-tui": "^1.10.0",
     "@types/bun": "latest",
+    "@types/stopword": "^2.0.3",
+    "graphology-types": "^0.24.8",
+    "lefthook": "^2.3.3",
+    "oxfmt": "^0.83.0",
+    "oxlint": "^1.98.0",
     "typebox": "^1.4.9",
     "typescript": "^7"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/harnesskg.ts"
+    ],
+    "skills": [
+      "./skills"
+    ],
+    "prompts": [
+      "./prompts/*.md"
+    ],
+    "changelogPath": "./CHANGELOG.md"
   }
 }

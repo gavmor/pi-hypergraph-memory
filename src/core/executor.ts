@@ -1,99 +1,117 @@
-import { canonicalizeLabel, normText } from "./normalize.js";
-import type { HyperGraph } from "./types.js";
+import { ExponentialBackoff, TimeoutStrategy, handleAll, retry, timeout, wrap } from "cockatiel";
+import { jsonrepair } from "jsonrepair";
+import { z } from "zod";
+import { normalizeLabelValue, normalizeText } from "./normalize.js";
+import {
+  DEFAULTS,
+  type ExecutorCallOptions,
+  type ExecutorFn,
+  type ItemScorer,
+  type LabelValue,
+} from "./types.js";
 
-export interface ExecutorPromptOptions {
-  multiLabel?: boolean;
-}
-
-/**
- * Frozen-executor scaffold (Listing D.1 shape): rendered memory, then the problem,
- * then a strict JSON answer contract. `**Problem:**` carries the ORIGINAL query
- * (shared affixes intact); the memory shows affix-stripped cases.
- */
-export function buildExecutorPrompt(
-  graph: HyperGraph,
-  context: string,
-  query: string,
-  opts: ExecutorPromptOptions = {},
-): string {
-  const labels = Object.values(graph.nodes)
-    .filter((n) => n.type === "label")
-    .map((n) => n.text);
-  const answer = opts.multiLabel
-    ? '"final_answer" is a JSON array of every applicable label'
-    : '"final_answer" is exactly one label';
-  return [
-    "Classify the problem using only the labels below.",
-    `Labels: ${labels.join(" | ")}`,
+export const formatExecutorPrompt = (context: string, input: string): string =>
+  [
+    "Solve the problem below based on the examples and lessons provided.",
+    "",
     context,
-    `**Problem:** ${query}`,
-    `Respond with ONLY a JSON object: {"reasoning": "...", "final_answer": ...} where ${answer} copied verbatim from the label list.`,
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-}
+    "",
+    "**Problem:**",
+    input,
+    "",
+    "**Instructions:**",
+    "- Use the patterns, lessons, and warnings above when they apply.",
+    "- Respond in JSON format.",
+    "",
+    '{"reasoning": "[your reasoning]", "final_answer": "[your answer]"}',
+  ].join("\n");
 
-/** First balanced top-level {...} in `raw`, tolerant of code fences and prose. */
-export function extractJsonObject(raw: string): unknown {
-  const text = raw.replace(/```(?:json)?/gi, "");
-  for (let start = text.indexOf("{"); start !== -1; start = text.indexOf("{", start + 1)) {
-    let depth = 0;
-    let inStr = false;
-    for (let i = start; i < text.length; i++) {
-      const c = text[i]!;
-      if (inStr) {
-        if (c === "\\") i++;
-        else if (c === '"') inStr = false;
-      } else if (c === '"') inStr = true;
-      else if (c === "{") depth++;
-      else if (c === "}" && --depth === 0) {
-        try {
-          return JSON.parse(text.slice(start, i + 1));
-        } catch {
-          break;
-        }
+const ExecutorOutputSchema = z.object({
+  reasoning: z.string().catch(""),
+  final_answer: z
+    .union([
+      z.string(),
+      z.array(z.coerce.string()).transform((a) => a.join(", ")),
+      z.coerce.string(),
+    ])
+    .transform(normalizeText),
+});
+
+export function parseExecutorOutput(raw: string): {
+  reasoning: string;
+  finalAnswer: string;
+  raw: string;
+  parseOk: boolean;
+} {
+  const candidates = [raw];
+  const first = raw.indexOf("{");
+  const last = raw.lastIndexOf("}");
+  if (first >= 0 && last > first) candidates.push(raw.slice(first, last + 1));
+
+  for (const slice of candidates) {
+    try {
+      const parsed = ExecutorOutputSchema.safeParse(JSON.parse(jsonrepair(slice)));
+      if (parsed.success) {
+        return {
+          reasoning: parsed.data.reasoning,
+          finalAnswer: parsed.data.final_answer,
+          raw,
+          parseOk: true,
+        };
       }
+    } catch {
+      // try next slice
     }
   }
-  return undefined;
+  return { reasoning: "", finalAnswer: normalizeText(raw), raw, parseOk: false };
 }
 
-export interface ParsedAnswer {
-  reasoning: string;
-  labels: string[];
-  parsed: boolean;
-}
-
-/** Parse the executor's JSON reply; labels are canonicalized against the closed inventory. */
-export function parseExecutorOutput(raw: string, closed: readonly string[]): ParsedAnswer {
-  const obj = extractJsonObject(raw);
-  if (!obj || typeof obj !== "object") return { reasoning: "", labels: [], parsed: false };
-  const o = obj as Record<string, unknown>;
-  const reasoning = typeof o.reasoning === "string" ? o.reasoning : "";
-  const fa = o.final_answer;
-  const candidates = Array.isArray(fa) ? fa : typeof fa === "string" ? [fa] : [];
-  const labels: string[] = [];
-  const push = (s: unknown) => {
-    const l = typeof s === "string" ? canonicalizeLabel(s, closed) : null;
-    if (l && !labels.includes(l)) labels.push(l);
+export function callExecutorWithRetry(
+  executor: ExecutorFn,
+  prompt: string,
+  opts?: Partial<ExecutorCallOptions>,
+): Promise<string> {
+  const callOpts: ExecutorCallOptions = {
+    temperature: opts?.temperature ?? DEFAULTS.executorTemperature,
+    maxTokens: opts?.maxTokens ?? DEFAULTS.executorMaxTokens,
+    timeoutMs: opts?.timeoutMs ?? DEFAULTS.executorTimeoutMs,
+    maxRetries: opts?.maxRetries ?? DEFAULTS.executorMaxRetries,
   };
-  for (const c of candidates) {
-    if (typeof c !== "string") continue;
-    const exact = closed.some((l) => normText(l) === normText(c));
-    // "a, b" style multi-label answers split before fuzzy containment can swallow them
-    if (!exact && /[;,]/.test(c)) c.split(/[;,]/).forEach(push);
-    else push(c);
-  }
-  return { reasoning, labels, parsed: labels.length > 0 };
+
+  const policy = wrap(
+    retry(handleAll, {
+      maxAttempts: callOpts.maxRetries + 1,
+      backoff: new ExponentialBackoff({ initialDelay: 500, maxDelay: 30_000 }),
+    }),
+    timeout(callOpts.timeoutMs, TimeoutStrategy.Aggressive),
+  );
+
+  return policy.execute(({ signal }) => executor(prompt, { ...callOpts, signal }), opts?.signal);
 }
 
-/** Set-F1 between predicted and gold labels; reduces to exact match for one label each. */
-export function scoreAnswer(predicted: readonly string[], gold: readonly string[]): number {
-  const p = new Set(predicted);
-  const g = new Set(gold);
-  const hit = [...p].filter((x) => g.has(x)).length;
-  if (hit === 0) return 0;
-  const precision = hit / p.size;
-  const recall = hit / g.size;
-  return (2 * precision * recall) / (precision + recall);
-}
+const splitSet = (s: string): Set<string> =>
+  new Set(
+    s
+      .split(/[,;、\n]+/)
+      .map((x) => normalizeText(x).toLowerCase())
+      .filter(Boolean),
+  );
+
+export const exactLabelScorer: ItemScorer = (pred, gold) =>
+  normalizeText(pred).toLowerCase() === (normalizeLabelValue(gold)[0] ?? "").toLowerCase() ? 1 : 0;
+
+export const exactSetScorer: ItemScorer = (pred, gold) => {
+  const p = splitSet(pred);
+  const g = new Set(normalizeLabelValue(gold).map((x) => x.toLowerCase()));
+  return p.size === g.size && [...g].every((x) => p.has(x)) ? 1 : 0;
+};
+
+export const multiLabelAtomicF1Scorer: ItemScorer = (pred: string, gold: LabelValue): number => {
+  const p = splitSet(pred);
+  const g = new Set(normalizeLabelValue(gold).map((x) => x.toLowerCase()));
+  if (!p.size && !g.size) return 1;
+  if (!p.size || !g.size) return 0;
+  let tp = 0;
+  for (const x of p) if (g.has(x)) tp++;
+  return (2 * tp) / (p.size + g.size);
+};

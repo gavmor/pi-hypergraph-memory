@@ -1,14 +1,35 @@
 import { describe, expect, test } from "bun:test";
-import { compileRaw } from "../src/core/compiler.js";
-import { crossover } from "../src/core/crossover.js";
-import { parseExecutorOutput, scoreAnswer } from "../src/core/executor.js";
-import { canonicalizeLabel, normalizeSpec } from "../src/core/normalize.js";
-import { render } from "../src/core/renderer.js";
-import { retrieve } from "../src/core/retriever.js";
-import { mulberry32 } from "../src/core/rng.js";
-import { runEvolutionLoop } from "../src/core/search.js";
-import { commonPrefix, commonSuffix, features, similarity, buildIdf, stripAffix } from "../src/core/similarity.js";
-import { resolveConfig, type BuilderRequest, type KgSpec, type TrainingRecord } from "../src/core/types.js";
+import {
+  binarizeHypergraph,
+  compileSpec,
+  deserializeHypergraph,
+  entityIdFor,
+  serializeHypergraph,
+} from "../src/core/compiler.js";
+import { crossoverSpecs, selectLeastOverlappingPair } from "../src/core/crossover.js";
+import {
+  callExecutorWithRetry,
+  exactLabelScorer,
+  exactSetScorer,
+  multiLabelAtomicF1Scorer,
+  parseExecutorOutput,
+} from "../src/core/executor.js";
+import { canonicalizeLabel, hashSpec, normalizeSpec } from "../src/core/normalize.js";
+import { retrieveAndRender, renderSubgraph } from "../src/core/renderer.js";
+import { retrieveSubgraph } from "../src/core/retriever.js";
+import {
+  computeShrunkMean,
+  partitionValidationFolds,
+  runEvolutionarySearch,
+} from "../src/core/search.js";
+import { computeSharedAffixes, createTextRanker, stripAffixes } from "../src/core/similarity.js";
+import type {
+  BuilderFn,
+  EvaluatedCandidate,
+  ExecutorFn,
+  KgSpec,
+  LabeledRecord,
+} from "../src/core/types.js";
 
 const LABELS = ["fruit", "vehicle", "tool"];
 const BODIES: Array<[string, string]> = [
@@ -22,217 +43,437 @@ const BODIES: Array<[string, string]> = [
   ["tool", "wrench bolt garage steel torque"],
   ["tool", "hand saw wood carpentry blade"],
 ];
-const train: TrainingRecord[] = BODIES.map(([label, body], i) => ({ index: i, text: `Classify: ${body} END`, label }));
+const train: LabeledRecord[] = BODIES.map(([label, body], i) => ({
+  index: i,
+  text: `Classify: ${body} END`,
+  label,
+}));
+const strippedBodies = new Set(BODIES.map(([, b]) => b));
 
 const SPEC: KgSpec = {
   labels: {
-    fruit: { cues: ["sweet edible produce"], distinguish: [{ against: "vehicle", rule: "fruit is eaten, vehicles are driven" }] },
-    vehicle: { cues: ["engine and road"], distinguish: [{ against: "tool", rule: "vehicles carry people, tools do work" }] },
+    fruit: {
+      cues: ["sweet edible produce"],
+      distinguish: [{ against: "vehicle", rule: "fruit is eaten, vehicles are driven" }],
+    },
+    vehicle: {
+      cues: ["engine and road"],
+      distinguish: [{ against: "tool", rule: "vehicles carry people, tools do work" }],
+    },
     tool: { cues: ["hand work with steel"], distinguish: [] },
   },
   exemplars: [0, 1, 2, 3, 4, 5, 6, 7, 8],
   rules: ["Prefer the label whose cues match the main noun."],
 };
 
+const compile = (spec: KgSpec = SPEC, records = train) =>
+  compileSpec(spec, records, { closedLabels: LABELS });
+
 describe("normalize", () => {
   test("canonicalizes case-insensitively, then by containment; drops unmatched", () => {
     expect(canonicalizeLabel("FRUIT", LABELS)).toBe("fruit");
     expect(canonicalizeLabel("label: vehicle (road)", LABELS)).toBe("vehicle");
     expect(canonicalizeLabel("spaceship", LABELS)).toBeNull();
+    expect(canonicalizeLabel(" open  label ")).toBe("open label"); // no closed set: pass through
   });
 
-  test("applies caps and drops unknown labels, bad exemplars, self-distinguish", () => {
+  test("applies Table C.2 caps and drops unknown labels and self/unknown distinguish targets", () => {
     const raw = {
       labels: {
         Fruit: {
           cues: Array.from({ length: 20 }, (_, i) => `cue ${i} ${"x".repeat(300)}`),
-          distinguish: [{ against: "fruit", rule: "self" }, { against: "ghost", rule: "nope" }],
+          distinguish: [
+            { against: "fruit", rule: "self" },
+            { against: "ghost", rule: "nope" },
+          ],
         },
         ghost: { cues: ["x"] },
       },
-      exemplars: [0, 0, 999, "2"],
+      exemplars: [0, 0, "2", null, "", true],
       rules: Array.from({ length: 20 }, (_, i) => `rule ${i}`),
     };
-    const { spec } = normalizeSpec(raw, { closedLabels: LABELS, trainIndices: new Set(train.map((t) => t.index)) });
+    const spec = normalizeSpec(raw, { closedLabels: LABELS });
     expect(Object.keys(spec.labels)).toEqual(["fruit"]);
     expect(spec.labels.fruit!.cues).toHaveLength(12);
     expect(spec.labels.fruit!.cues[0]!.length).toBeLessThanOrEqual(200);
     expect(spec.labels.fruit!.distinguish).toEqual([]);
-    expect(spec.exemplars).toEqual([0, 2]);
+    expect(spec.exemplars).toEqual([0, 2]); // null/""/true must not coerce to 0/0/1
     expect(spec.rules).toHaveLength(12);
+  });
+
+  test("accepts array-of-objects labels and tuple distinguish; hash ignores key order", () => {
+    const loose = normalizeSpec(
+      {
+        labels: [
+          { label: "Fruit", cues: ["sweet"], distinguish: [["vehicle", "eaten vs driven"]] },
+        ],
+        exemplars: [],
+        rules: [],
+      },
+      { closedLabels: LABELS },
+    );
+    expect(loose.labels.fruit).toEqual({
+      cues: ["sweet"],
+      distinguish: [{ against: "vehicle", rule: "eaten vs driven" }],
+    });
+    const reordered: KgSpec = {
+      rules: SPEC.rules,
+      exemplars: [...SPEC.exemplars].reverse(),
+      labels: { tool: SPEC.labels.tool!, fruit: SPEC.labels.fruit!, vehicle: SPEC.labels.vehicle! },
+    };
+    expect(hashSpec(normalizeSpec(reordered))).toBe(hashSpec(normalizeSpec(SPEC)));
   });
 });
 
-describe("compiler", () => {
-  test("binds exemplars to their recorded label, ignoring builder labels", () => {
-    const multi: TrainingRecord[] = [{ index: 0, text: "Classify: a b END", label: ["fruit", "tool"] }, ...train.slice(1)];
-    const { graph } = compileRaw({ labels: { vehicle: { cues: ["x"] } }, exemplars: [0] }, multi, { closedLabels: LABELS });
-    const ex = Object.values(graph.nodes).find((n) => n.type === "example")!;
-    const labelsOfEx = graph.edges
-      .filter((e) => e.type === "supports_label" && e.nodes.includes(ex.id))
-      .map((e) => graph.nodes[e.nodes[0]!]!.text)
+describe("compiler (Levi incidence graph)", () => {
+  test("binds exemplars to their recorded label(s), ignoring builder labels", () => {
+    const multi: LabeledRecord[] = [
+      { index: 0, text: "Classify: a b END", label: ["fruit", "tool"] },
+      ...train.slice(1),
+    ];
+    const graph = compileSpec(
+      { labels: { vehicle: { cues: ["x"], distinguish: [] } }, exemplars: [0, 999], rules: [] },
+      multi,
+      { closedLabels: LABELS },
+    );
+    const exId = entityIdFor("example", "a b");
+    expect(graph.hasNode(exId)).toBe(true);
+    const labelsOfEx = graph
+      .neighbors(exId)
+      .flatMap((hid) => graph.neighbors(hid))
+      .filter((id) => id !== exId && graph.getNodeAttribute(id, "kind") === "entity")
+      .map((id) => (graph.getNodeAttributes(id) as { text: string }).text)
       .sort();
-    expect(labelsOfEx).toEqual(["fruit", "tool"]); // one hyperedge per atomic label, never "vehicle"
+    expect(labelsOfEx).toEqual(["fruit", "tool"]); // one hyperedge per atomic label; never "vehicle"; 999 dropped
   });
 
   test("dedupes nodes and merges duplicate hyperedges (frequency++, mean confidence)", () => {
     const dup: KgSpec = {
       labels: {
-        fruit: { cues: ["Sweet  Thing", "sweet thing"], distinguish: [{ against: "vehicle", rule: "same rule" }] },
-        vehicle: { cues: [], distinguish: [{ against: "fruit", rule: "same rule" }] },
+        fruit: {
+          cues: ["Sweet  Thing", "sweet thing"],
+          distinguish: [{ against: "vehicle", rule: "same rule" }],
+        },
+        vehicle: { cues: [], distinguish: [{ against: "fruit", rule: "Same  rule" }] },
       },
       exemplars: [],
       rules: [],
     };
-    const { graph } = compileRaw(dup, train, { closedLabels: LABELS });
-    const conf = graph.edges.filter((e) => e.type === "confusion_cluster");
-    expect(conf).toHaveLength(1);
-    expect(conf[0]!.frequency).toBe(2);
-    expect(Object.values(graph.nodes).filter((n) => n.type === "concept")).toHaveLength(1);
+    const graph = compile(dup);
+    const clusters = graph.filterNodes(
+      (_id, a) => a.kind === "hyperedge" && a.edgeType === "confusion_cluster",
+    );
+    expect(clusters).toHaveLength(1);
+    const attr = graph.getNodeAttributes(clusters[0]!) as { frequency: number; confidence: number };
+    expect(attr.frequency).toBe(2);
+    expect(attr.confidence).toBeCloseTo(1);
+    expect(
+      graph.filterNodes((_id, a) => a.kind === "entity" && a.nodeType === "concept"),
+    ).toHaveLength(1);
   });
 
-  test("is deterministic and persists shared affixes", () => {
-    const a = compileRaw(SPEC, train, { closedLabels: LABELS }).graph;
-    const b = compileRaw(structuredClone(SPEC), train, { closedLabels: LABELS }).graph;
-    expect(JSON.stringify(a)).toBe(JSON.stringify(b));
-    expect(a.sharedPrefix).toBe("Classify: ");
-    expect(a.sharedSuffix).toBe(" END");
+  test("is deterministic, persists shared affixes, and round-trips through export/from", () => {
+    const a = compile();
+    const b = compile(structuredClone(SPEC));
+    expect(JSON.stringify(serializeHypergraph(a))).toBe(JSON.stringify(serializeHypergraph(b)));
+    expect(a.getAttribute("sharedPrefix")).toBe("Classify: ");
+    expect(a.getAttribute("sharedSuffix")).toBe(" END");
+    const back = deserializeHypergraph(JSON.parse(JSON.stringify(serializeHypergraph(a))));
+    expect(back.order).toBe(a.order);
+    expect(back.getAttribute("specHash")).toBe(a.getAttribute("specHash"));
+  });
+
+  test("binarization projects arity>2 hyperedges onto pairs", () => {
+    const g = compile();
+    const bin = binarizeHypergraph(g);
+    const arities = bin.filterNodes((_id, a) => a.kind === "hyperedge").map((id) => bin.degree(id));
+    expect(Math.max(...arities)).toBe(2);
+    expect(
+      g.filterNodes((id, a) => a.kind === "hyperedge" && g.degree(id) > 2).length,
+    ).toBeGreaterThan(0);
   });
 });
 
 describe("similarity", () => {
-  test("affixes are literal and non-overlapping", () => {
-    expect(commonPrefix(["abcX", "abcY"])).toBe("abc");
-    expect(commonSuffix(["xzz", "yzz"], 0)).toBe("zz");
-    expect(commonSuffix(["aa", "aa"], 2)).toBe("");
-    expect(stripAffix("Classify: hi END", "Classify: ", " END")).toBe("hi");
+  test("affixes are literal; stripping is identical for corpus and queries", () => {
+    expect(computeSharedAffixes(["abcX!", "abcY!"])).toEqual({ prefix: "abc", suffix: "!" });
+    expect(computeSharedAffixes(["only"])).toEqual({ prefix: "", suffix: "" });
+    expect(stripAffixes("Classify: hi END", "Classify: ", " END")).toBe("hi");
   });
 
-  test("Eq. C.1 takes the larger of word and 3-gram views", () => {
-    const docs = ["running quickly", "runner quick", "zebra"].map(features);
-    const idf = buildIdf(docs);
-    // no shared words (stems differ) but many shared 3-grams
-    expect(docs[0]!.words.has("runner")).toBe(false);
-    expect(similarity(docs[0]!, docs[1]!, idf)).toBeGreaterThan(0.1);
-    expect(similarity(docs[0]!, docs[2]!, idf)).toBe(0);
+  test("Eq. C.1 ranker puts the closest text first and gives 0 to disjoint text", () => {
+    const entries = [
+      { id: "far", text: "zebra stripes savanna" },
+      { id: "near", text: "running quickly downhill" },
+      { id: "mid", text: "runner quick start" },
+    ];
+    const ranked = createTextRanker(entries).rankAll("running quickly");
+    expect(ranked[0]!.id).toBe("near");
+    expect(ranked.find((r) => r.id === "far")!.score).toBe(0);
+    expect(ranked.find((r) => r.id === "mid")!.score).toBeGreaterThan(0); // via 3-gram view
+  });
+
+  test("bm25 scorer ranks by term match", () => {
+    const ranked = createTextRanker(
+      [
+        { id: "a", text: "apple orchard" },
+        { id: "b", text: "diesel truck" },
+      ],
+      "bm25",
+    ).rankAll("diesel");
+    expect(ranked[0]!.id).toBe("b");
   });
 });
 
 describe("retriever + renderer", () => {
-  const graph = compileRaw(SPEC, train, { closedLabels: LABELS }).graph;
+  const graph = compile();
+  const query = "Classify: red apple sweet orchard END";
 
   test("boundary look-alikes come from gated traversal over confusion hyperedges", () => {
-    const r = retrieve(graph, "Classify: red apple sweet orchard END");
-    expect(r.trace.traversal.ran).toBe(true);
-    expect(r.boundary.length).toBeGreaterThan(0);
-    expect(r.boundary[0]!.rule).toContain("eaten");
-    expect(retrieve(graph, "Classify: red apple sweet orchard END", { mode: "flat" }).boundary).toEqual([]);
+    const r = retrieveSubgraph(graph, query);
+    expect(r.traversalUsed).toBe(true);
+    const b = r.boundaryCases.find(
+      (x) => x.sourceLabel === "fruit" && x.alternativeLabel === "vehicle",
+    );
+    expect(b?.ruleText).toContain("eaten");
+    expect(b?.exemplarId).not.toBeNull();
+    expect(retrieveSubgraph(graph, query, { mode: "flat" }).boundaryCases).toEqual([]);
   });
 
   test("skips traversal below the confusion density threshold", () => {
-    const sparse = compileRaw({ ...SPEC, labels: { ...SPEC.labels, vehicle: { cues: ["engine"], distinguish: [] } } }, train, { closedLabels: LABELS }).graph;
-    const r = retrieve(sparse, "Classify: red apple sweet orchard END");
-    expect(r.trace.traversal.ran).toBe(false);
-    expect(r.trace.traversal.skipped).toMatch(/density/);
-    expect(r.boundary).toEqual([]);
+    const sparse = compile({
+      ...SPEC,
+      labels: { ...SPEC.labels, vehicle: { cues: ["engine"], distinguish: [] } },
+    });
+    const r = retrieveSubgraph(sparse, query);
+    expect(r.confusionDensity).toBeLessThan(0.5);
+    expect(r.traversalUsed).toBe(false);
+    expect(r.boundaryCases).toEqual([]);
   });
 
   test("examples display by ascending similarity: the closest match is last", () => {
-    const r = retrieve(graph, "Classify: ripe apple orchard harvest END", { mode: "flat" });
-    const out = render(r);
-    const closest = r.examples[0]!;
+    const r = retrieveSubgraph(graph, "Classify: ripe apple orchard harvest END", { mode: "flat" });
+    const out = renderSubgraph(graph, r);
+    const closest = r.selectedExemplars[0]!;
+    const closestText = (graph.getNodeAttributes(closest.id) as { text: string }).text;
     const caseLines = out.context.split("\n").filter((l) => l.startsWith("Case: "));
-    expect(caseLines.at(-1)).toBe(`Case: ${closest.text}`);
-    expect(r.examples.every((e, i, a) => i === 0 || a[i - 1]!.similarity >= e.similarity)).toBe(true);
+    expect(caseLines.at(-1)).toBe(`Case: ${closestText}`);
+    expect(r.selectedExemplars.every((e, i, a) => i === 0 || a[i - 1]!.score >= e.score)).toBe(
+      true,
+    );
   });
 
-  test("never truncates inside an item and respects the budget", () => {
-    const cfg = resolveConfig({ contextBudgetChars: 420, playbookBudgetChars: 150 });
-    const r = retrieve(graph, "Classify: red apple sweet orchard END", { cfg });
-    const out = render(r, cfg);
-    expect(out.chars).toBeLessThanOrEqual(420);
-    const full = new Set(r.examples.map((e) => `Case: ${e.text}`));
-    for (const l of out.context.split("\n").filter((x) => x.startsWith("Case: "))) expect(full.has(l)).toBe(true);
-    for (const line of out.context.split("\n").filter((x) => x.startsWith("- **"))) {
-      expect(r.guide.some((g) => line === `- **${g.label}**: ${g.cues.join("; ")}`)).toBe(true);
+  test("never truncates inside an item and respects the budgets", () => {
+    const config = { contextBudgetChars: 520, playbookBudgetChars: 150 };
+    const out = retrieveAndRender(graph, query, { config });
+    expect(out.charCount).toBeLessThanOrEqual(520);
+    expect(out.playbookCharCount).toBeLessThanOrEqual(150);
+    for (const l of out.context.split("\n").filter((x) => x.startsWith("Case: "))) {
+      expect(strippedBodies.has(l.slice("Case: ".length))).toBe(true);
     }
+    expect(retrieveAndRender(graph, query).charCount).toBeLessThanOrEqual(9_000);
+  });
+
+  test("a reusable index gives the same answer as a fresh one", () => {
+    const fresh = retrieveAndRender(graph, query).context;
+    expect(retrieveAndRender(graph, query).context).toBe(fresh);
   });
 });
 
-describe("executor parsing", () => {
-  test("extracts JSON from fenced prose and canonicalizes labels", () => {
-    const p = parseExecutorOutput('Sure:\n```json\n{"reasoning": "a {b}", "final_answer": "Fruit"}\n```', LABELS);
-    expect(p).toEqual({ reasoning: "a {b}", labels: ["fruit"], parsed: true });
-    expect(parseExecutorOutput("no json", LABELS).parsed).toBe(false);
-    expect(parseExecutorOutput('{"final_answer": "fruit, tool"}', LABELS).labels).toEqual(["fruit", "tool"]);
+describe("executor", () => {
+  test("repairs fenced / python-ish JSON and keeps list answers", () => {
+    expect(
+      parseExecutorOutput('Sure:\n```json\n{"reasoning": "a {b}", "final_answer": "Fruit"}\n```'),
+    ).toMatchObject({ reasoning: "a {b}", finalAnswer: "Fruit", parseOk: true });
+    expect(
+      parseExecutorOutput("{'reasoning': 'x', 'final_answer': ['fruit', 'tool'],}").finalAnswer,
+    ).toBe("fruit, tool");
+    expect(parseExecutorOutput("not json at all").parseOk).toBe(false);
   });
 
-  test("set-F1 scoring", () => {
-    expect(scoreAnswer(["a"], ["a"])).toBe(1);
-    expect(scoreAnswer(["a", "b"], ["a", "c"])).toBeCloseTo(0.5);
-    expect(scoreAnswer([], ["a"])).toBe(0);
+  test("scorers", () => {
+    expect(exactLabelScorer(" Fruit ", "fruit")).toBe(1);
+    expect(exactLabelScorer("tool", "fruit")).toBe(0);
+    expect(exactSetScorer("tool, fruit", ["fruit", "tool"])).toBe(1);
+    expect(exactSetScorer("fruit", ["fruit", "tool"])).toBe(0);
+    expect(multiLabelAtomicF1Scorer("fruit, x", ["fruit", "tool"])).toBeCloseTo(0.5);
+    expect(multiLabelAtomicF1Scorer("", ["fruit"])).toBe(0);
+  });
+
+  test("passes deterministic call options and the abort signal to the executor", async () => {
+    let seen: Parameters<ExecutorFn>[1] | undefined;
+    const out = await callExecutorWithRetry(async (_p, o) => ((seen = o), "ok"), "prompt", {
+      maxRetries: 0,
+      timeoutMs: 1_000,
+    });
+    expect(out).toBe("ok");
+    expect(seen?.temperature).toBe(0);
+    expect(seen?.signal).toBeDefined();
   });
 });
 
 describe("crossover", () => {
-  test("inherits whole label blocks from one parent each", () => {
-    const b: KgSpec = { labels: { fruit: { cues: ["B-cue"], distinguish: [] }, extra: { cues: ["e"], distinguish: [] } }, exemplars: [5], rules: ["B"] };
-    for (let seed = 0; seed < 10; seed++) {
-      const child = crossover(SPEC, b, mulberry32(seed));
-      expect([SPEC.labels.fruit!.cues[0], "B-cue"]).toContain(child.labels.fruit!.cues[0]!);
-      expect(child.labels.fruit!.cues).toHaveLength(1);
-      expect(child.labels.extra).toBeDefined();
-      expect(child.exemplars).toContain(5);
-    }
+  test("takes each label block from the parent with more per-label credit and keeps donor distinguish rules", () => {
+    const b: KgSpec = {
+      labels: {
+        fruit: { cues: ["B-cue"], distinguish: [{ against: "tool", rule: "B rule" }] },
+        extra: { cues: ["e"], distinguish: [] },
+      },
+      exemplars: [5],
+      rules: ["B"],
+    };
+    const child = crossoverSpecs(SPEC, b, new Map([["fruit", 0]]), new Map([["fruit", 1]]), {
+      closedLabels: [...LABELS, "extra"],
+    });
+    expect(child.labels.fruit!.cues).toEqual(["B-cue"]);
+    expect(child.labels.fruit!.distinguish.map((d) => d.rule)).toContain(
+      "fruit is eaten, vehicles are driven",
+    ); // donor rule imported
+    expect(child.labels.vehicle).toEqual(SPEC.labels.vehicle);
+    expect(child.labels.extra).toBeDefined();
+    expect(child.exemplars).toContain(5);
+    const keepA = crossoverSpecs(SPEC, b, new Map([["fruit", 1]]), new Map([["fruit", 0]]), {
+      closedLabels: [...LABELS, "extra"],
+    });
+    expect(keepA.labels.fruit!.cues).toEqual(SPEC.labels.fruit!.cues);
+  });
+
+  test("selects the pair whose per-item wins overlap least", () => {
+    const c = (h: string) => ({ specHash: h }) as EvaluatedCandidate;
+    const scores = new Map([
+      [
+        "a",
+        new Map([
+          [1, 1],
+          [2, 1],
+          [3, 0],
+        ]),
+      ],
+      [
+        "b",
+        new Map([
+          [1, 1],
+          [2, 1],
+          [3, 0],
+        ]),
+      ],
+      [
+        "c",
+        new Map([
+          [1, 0],
+          [2, 0],
+          [3, 1],
+        ]),
+      ],
+    ]);
+    const pair = selectLeastOverlappingPair([c("a"), c("b"), c("c")], scores, [1, 2, 3]);
+    expect(pair?.map((x) => x.specHash)).toContain("c");
   });
 });
 
 describe("search", () => {
-  // Oracle executor: right answer iff the rendered memory contains the magic cue.
-  const val: TrainingRecord[] = Array.from({ length: 40 }, (_, i) => ({
+  const val: LabeledRecord[] = Array.from({ length: 40 }, (_, i) => ({
     index: 1000 + i,
     text: `Classify: val item ${i} [gold:${LABELS[i % 3]}] END`,
     label: LABELS[i % 3]!,
   }));
-  const executor = async (prompt: string) => {
-    const gold = /\*\*Problem:\*\* .*\[gold:(\w+)\]/.exec(prompt)![1]!;
+
+  // Oracle executor: right answer iff the rendered memory contains the magic cue.
+  const executor: ExecutorFn = async (prompt) => {
+    const gold = /\*\*Problem:\*\*\n.*\[gold:(\w+)\]/.exec(prompt)![1]!;
     const answer = prompt.includes("MAGIC") ? gold : LABELS[(LABELS.indexOf(gold) + 1) % 3]!;
     return JSON.stringify({ reasoning: "", final_answer: answer });
   };
-
-  test("only F0 failures reach the builder; MAGIC mutation is promoted, then compressed", async () => {
-    const requests: BuilderRequest[] = [];
-    const withMagic = (s: KgSpec, only = false): KgSpec => ({
-      ...s,
-      labels: Object.fromEntries(
-        Object.entries(s.labels).map(([k, v]) => [k, { ...v, cues: only ? ["MAGIC"] : [...v.cues, "MAGIC"] }]),
-      ),
+  const withMagic = (s: KgSpec, only = false): KgSpec => ({
+    ...s,
+    labels: Object.fromEntries(
+      Object.entries(s.labels).map(([k, v]) => [
+        k,
+        { ...v, cues: only ? ["MAGIC"] : [...v.cues, "MAGIC"] },
+      ]),
+    ),
+  });
+  const run = (
+    builder: BuilderFn,
+    extra: Partial<Parameters<typeof runEvolutionarySearch>[0]> = {},
+  ) =>
+    runEvolutionarySearch({
+      trainRecords: train,
+      validationRecords: val,
+      closedLabels: LABELS,
+      seed: 7,
+      builder,
+      executor,
+      scorer: exactLabelScorer,
+      config: { executorMaxRetries: 0 },
+      ...extra,
     });
-    const builder = async (req: BuilderRequest) => {
-      requests.push(req);
-      if (req.kind === "init") return [SPEC];
-      if (req.kind === "mutate") return [withMagic(req.parent)];
-      return [withMagic(req.parent, true)];
-    };
-    const result = await runEvolutionLoop({ train, val, labels: LABELS, executor, builder }, { seed: 7 });
 
-    const failureIdx = new Set(requests.flatMap((r) => (r.kind === "mutate" ? r.failures.map((f) => f.index) : [])));
-    expect(result.folds).toEqual({ f0: 20, vsel: 20, kappa: 20 });
-    expect(failureIdx.size).toBeGreaterThan(0);
-    expect(failureIdx.size).toBeLessThanOrEqual(result.folds.f0);
-    expect(requests.some((r) => r.kind === "mutate")).toBe(true);
-    expect(requests.some((r) => r.kind === "compress")).toBe(true);
-    expect(result.best.summary.vselMean).toBe(1);
-    expect(result.best.summary.origin).toBe("compress");
-    expect(result.spent).toBeLessThanOrEqual(result.budget);
+  test("folds partition V deterministically with kappa = min(25, floor(|V|/2))", () => {
+    const folds = partitionValidationFolds(val, 7);
+    expect(folds.map((f) => f.length)).toEqual([20, 20]);
+    expect(
+      folds
+        .flat()
+        .map((r) => r.index)
+        .sort(),
+    ).toEqual(val.map((r) => r.index).sort());
+    expect(partitionValidationFolds(val, 7).map((f) => f.map((r) => r.index))).toEqual(
+      folds.map((f) => f.map((r) => r.index)),
+    );
+    expect(partitionValidationFolds(val.slice(0, 3), 1).map((f) => f.length)).toEqual([1, 1, 1]);
+    expect(computeShrunkMean([1, 1], 0.5, 8)).toBeCloseTo((2 + 4) / 10);
   });
 
-  test("a spent budget stops the search and still returns the evaluated best", async () => {
-    const result = await runEvolutionLoop(
-      { train, val, labels: LABELS, executor, builder: async () => [SPEC] },
-      { seed: 1, budget: 45 },
-    );
-    expect(result.spent).toBeLessThanOrEqual(45);
-    expect(result.best.summary.origin).toBe("init");
+  test("only F0 failures and train records reach the builder; the magic mutation is promoted, then compressed", async () => {
+    const requests: Array<Parameters<BuilderFn>[0]> = [];
+    const builder: BuilderFn = async (req) => {
+      requests.push(req);
+      if (req.operator === "build")
+        return [{ ...SPEC, rules: [`directive ${req.directiveIndex}`] }];
+      if (req.operator === "mutate") return [withMagic(req.parentSpec!)];
+      return [withMagic(req.parentSpec!, true)];
+    };
+    const result = await run(builder);
+
+    const f0 = new Set(partitionValidationFolds(val, 7)[0]!.map((r) => r.index));
+    const failureIdx = requests.flatMap((r) => r.failurePack?.failures.map((f) => f.index) ?? []);
+    expect(failureIdx.length).toBeGreaterThan(0);
+    expect(failureIdx.every((i) => f0.has(i))).toBe(true);
+    expect(requests.every((r) => r.trainRecords.every((t) => t.index < 1000))).toBe(true);
+
+    expect(requests.some((r) => r.operator === "mutate")).toBe(true);
+    expect(requests.some((r) => r.operator === "compress")).toBe(true);
+    expect(result.winnerRawValScore).toBe(1);
+    expect(result.winner.lineage.operator).toBe("compress");
+    expect(result.spentEvaluations).toBeLessThanOrEqual(result.budget);
+  });
+
+  test("a builder that keeps returning nothing ends after maxStaleGenerations", async () => {
+    let mutates = 0;
+    const builder: BuilderFn = async (req) => {
+      if (req.operator === "build")
+        return (req.directiveIndex ?? 0) < 2
+          ? [{ ...SPEC, rules: [`d${req.directiveIndex}`] }]
+          : [];
+      if (req.operator === "mutate") mutates++;
+      return [];
+    };
+    const result = await run(builder, { config: { executorMaxRetries: 0, crossoverProb: 0 } });
+    expect(mutates).toBe(3);
+    expect(result.winner.lineage.operator).toBe("build");
+  });
+
+  test("a spent budget stops the search and still returns the fully evaluated best", async () => {
+    const result = await run(async () => [SPEC], {
+      config: { executorMaxRetries: 0, budgetMultiplier: 1.1 },
+    });
+    expect(result.budget).toBeCloseTo(44);
+    expect(result.spentEvaluations).toBeLessThanOrEqual(44);
+    expect(result.winner.fullyEvaluated).toBe(true);
+  });
+
+  test("fails loudly when no candidate can be fully evaluated", async () => {
+    await expect(run(async () => [])).rejects.toThrow(/no candidate was fully evaluated/);
   });
 });
