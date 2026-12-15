@@ -71,6 +71,9 @@ export function callExecutorWithRetry(
   prompt: string,
   opts?: Partial<ExecutorCallOptions>,
 ): Promise<string> {
+  // cockatiel only consults the signal between attempts; without this, an already-cancelled run still makes a call.
+  if (opts?.signal?.aborted) return Promise.reject(opts.signal.reason);
+
   const callOpts: ExecutorCallOptions = {
     temperature: opts?.temperature ?? DEFAULTS.executorTemperature,
     maxTokens: opts?.maxTokens ?? DEFAULTS.executorMaxTokens,

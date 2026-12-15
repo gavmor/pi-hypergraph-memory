@@ -54,7 +54,6 @@ export interface PiCliBuilderOptions {
   builderModel?: string | undefined;
   taskFamily?: "discriminative" | "generative" | "lawbench" | undefined;
   timeoutMs?: number | undefined;
-  signal?: AbortSignal | undefined;
 }
 
 const jsonl = (rows: readonly LabeledRecord[]) =>
@@ -133,7 +132,7 @@ export function createPiCliBuilder(pi: ExtensionAPI, o: PiCliBuilderOptions): Bu
     const res = await pi.exec("pi", args, {
       cwd: dir,
       timeout: o.timeoutMs ?? 20 * 60_000,
-      ...(o.signal ? { signal: o.signal } : {}),
+      ...(req.signal ? { signal: req.signal } : {}),
     });
     if (res.code !== 0)
       throw new Error(`builder turn failed (exit ${res.code}): ${res.stderr.slice(-400)}`);

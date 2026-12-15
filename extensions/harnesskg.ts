@@ -75,6 +75,7 @@ const BASH_FALLBACK = /val_sel|test\.jsonl/i;
 
 export default function harnessKgExtension(pi: ExtensionAPI) {
   let state: HarnessState = { activeGraphPath: null, lockedPaths: [] };
+  let running: AbortController | null = null; // the in-flight /hkg-evolve, if any
 
   const persist = () => pi.appendEntry(STATE_TYPE, state);
   const isLocked = (target: string) =>
@@ -90,6 +91,8 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
       state.activeGraphPath ? `KG: ${state.activeGraphPath}` : undefined,
     );
   });
+
+  pi.on("session_shutdown", () => running?.abort());
 
   // 1. Hard leakage guard: builder turns cannot inspect V_sel or test splits.
   pi.on("tool_call", async (event, ctx) => {
@@ -184,6 +187,15 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
     },
   });
 
+  pi.registerCommand("hkg-stop", {
+    description: "Cancel a running /hkg-evolve (keeps the best candidate found so far)",
+    handler: async (_args, ctx) => {
+      if (!running) return ctx.ui.notify("No /hkg-evolve is running", "info");
+      running.abort();
+      ctx.ui.notify("Cancelling /hkg-evolve...", "info");
+    },
+  });
+
   pi.registerCommand("hkg-freeze", {
     description: "Attach a frozen graph.json to this session: /hkg-freeze <graph.json>",
     handler: async (args, ctx) => {
@@ -236,6 +248,10 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
   });
 
   async function runWithStatus(configPath: string, ctx: ExtensionCommandContext): Promise<void> {
+    if (running)
+      return ctx.ui.notify("An /hkg-evolve is already running; /hkg-stop cancels it", "warning");
+    const ctl = new AbortController();
+    running = ctl;
     const status = (text?: string) => ctx.ui.setStatus("harnesskg-evolve", text);
     const priorLocks = state.lockedPaths;
     try {
@@ -274,6 +290,7 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
         ...(s.maxStaleGenerations !== undefined
           ? { maxStaleGenerations: s.maxStaleGenerations }
           : {}),
+        signal: ctl.signal,
         scorer: SCORERS[s.scoring ?? "exact"],
         executor: createExecutor(ctx, cfg.executorModel),
         builder: createPiCliBuilder(pi, {
@@ -301,12 +318,13 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
         archive: result.archive.map((c) => ({ specHash: c.specHash, lineage: c.lineage })),
       });
       ctx.ui.notify(
-        `HarnessKG search done: selection ${result.winnerSelectionScore.toFixed(3)} (raw ${result.winnerRawValScore.toFixed(3)}) in ${result.spentEvaluations}/${result.budget} calls -> ${resolve(outDir, "graph.json")}`,
+        `HarnessKG search ${ctl.signal.aborted ? "cancelled (best so far)" : "done"}: selection ${result.winnerSelectionScore.toFixed(3)} (raw ${result.winnerRawValScore.toFixed(3)}) in ${result.spentEvaluations}/${result.budget} calls -> ${resolve(outDir, "graph.json")}`,
         "info",
       );
     } catch (e) {
       ctx.ui.notify(`/hkg-evolve failed: ${e instanceof Error ? e.message : e}`, "error");
     } finally {
+      running = null;
       state = { ...state, lockedPaths: priorLocks };
       status(undefined);
     }

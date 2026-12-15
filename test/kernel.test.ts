@@ -414,6 +414,15 @@ describe("archive", () => {
     ).toEqual(["A"]);
   });
 
+  test("keeps a dominant candidate alongside a unique-item specialist", () => {
+    const c = cache({ B: [1, 1, 0, 0], C: [0, 0, 1, 0], A: [1, 1, 1, 0], D: [0, 0, 0, 1] });
+    expect(
+      updateArchive([cand("B"), cand("C"), cand("A"), cand("D")], c, [0, 1, 2, 3]).map(
+        (x) => x.specHash,
+      ),
+    ).toEqual(["A", "D"]);
+  });
+
   test("keeps every candidate when none dominates, and unique winners when they exist", () => {
     expect(
       updateArchive([cand("X"), cand("Y")], cache({ X: [1, 1], Y: [1, 1] }), [0, 1]).map(
@@ -533,6 +542,60 @@ describe("search", () => {
     expect(result.budget).toBeCloseTo(44);
     expect(result.spentEvaluations).toBeLessThanOrEqual(44);
     expect(result.winner.fullyEvaluated).toBe(true);
+  });
+
+  test("leftover budget never completes a candidate that failed screening", async () => {
+    let mutates = 0;
+    const builder: BuilderFn = async (req) => {
+      if (req.operator === "build")
+        return (req.directiveIndex ?? 0) < 2
+          ? [{ ...SPEC, rules: [`d${req.directiveIndex}`] }]
+          : [];
+      return ++mutates === 1 ? [{ ...req.parentSpec!, rules: ["other"] }] : []; // fails screening: no MAGIC, delta 0
+    };
+    // budget 3*40 = 120: seeds 80 + one 10-item screen = 90; the other 30 would exactly finish the rejected candidate
+    const result = await run(builder, {
+      config: { executorMaxRetries: 0, crossoverProb: 0, budgetMultiplier: 3 },
+    });
+    expect(result.spentEvaluations).toBe(90);
+  });
+
+  test("screen size shrinks to F0 on small validation slices, so every proposal gets screened", async () => {
+    const small = val.slice(0, 10); // kappa = 5 < minibatchSize 10
+    let sawOther = false;
+    const spy: ExecutorFn = async (prompt, o) => {
+      if (prompt.includes("- other")) sawOther = true;
+      return executor(prompt, o);
+    };
+    let mutates = 0;
+    const builder: BuilderFn = async (req) => {
+      if (req.operator === "build") return [{ ...SPEC, rules: [`d${req.directiveIndex}`] }];
+      return ++mutates === 1
+        ? [withMagic(req.parentSpec!), { ...req.parentSpec!, rules: ["other"] }]
+        : [];
+    };
+    // budget 3*10 = 30: seeds use 20, leaving 10 = exactly two 5-item screens
+    await run(builder, {
+      validationRecords: small,
+      executor: spy,
+      config: { executorMaxRetries: 0, crossoverProb: 0, budgetMultiplier: 3 },
+    });
+    expect(sawOther).toBe(true);
+  });
+
+  test("the cancellation signal reaches the builder and a cancelled search returns its best candidate", async () => {
+    const ctl = new AbortController();
+    const seen: Array<AbortSignal | undefined> = [];
+    const builder: BuilderFn = async (req) => {
+      seen.push(req.signal);
+      if (req.operator === "build") return [{ ...SPEC, rules: [`d${req.directiveIndex}`] }];
+      ctl.abort(); // user cancels during the first mutation
+      return [withMagic(req.parentSpec!)];
+    };
+    const result = await run(builder, { signal: ctl.signal });
+    expect(seen.every((s) => s === ctl.signal)).toBe(true);
+    expect(result.winner.fullyEvaluated).toBe(true);
+    expect(result.winner.lineage.operator).toBe("build");
   });
 
   test("maxBuilderCalls caps builder invocations", async () => {

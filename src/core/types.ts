@@ -185,6 +185,8 @@ export type BuilderFn = (req: {
   failurePack?: FailurePack;
   trainRecords: readonly LabeledRecord[];
   closedLabels?: readonly string[];
+  /** Aborted when the search is cancelled; long-running builders should stop. */
+  signal?: AbortSignal | undefined;
 }) => Promise<KgSpec[]>;
 
 export interface EvaluatedCandidate {

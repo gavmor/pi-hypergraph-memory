@@ -121,27 +121,16 @@ const pairedDelta = (
   });
 
 /**
- * Archive = candidates that uniquely answer some item. When no candidate is the unique best on any
- * item (ties everywhere, or one candidate tying each rival on different items), fall back to the
- * Pareto-non-dominated set on the per-item score vector, so a dominant candidate is never dropped
- * in favour of whichever happened to be evaluated first.
+ * Archive = the Pareto-non-dominated candidates on the per-item score vector. Every candidate that
+ * uniquely answers some item is non-dominated (nothing can match it on that item), so complementary
+ * specialists are kept; a candidate that dominates the rest is kept too, and dominated ones drop out.
  */
 export function updateArchive(
   full: readonly EvaluatedCandidate[],
   cache: Map<string, Map<number, ItemEval>>,
   allIds: readonly number[],
 ): EvaluatedCandidate[] {
-  if (!full.length) return [];
   const score = (c: EvaluatedCandidate, id: number) => cache.get(c.specHash)?.get(id)?.score ?? 0;
-  const uniqueWinners = new Set<string>();
-  for (const id of allIds) {
-    const maxScore = Math.max(...full.map((c) => score(c, id)));
-    if (maxScore <= 0) continue;
-    const holders = full.filter((c) => score(c, id) === maxScore);
-    if (holders.length === 1) uniqueWinners.add(holders[0]!.specHash);
-  }
-  if (uniqueWinners.size) return full.filter((c) => uniqueWinners.has(c.specHash));
-
   const dominates = (a: EvaluatedCandidate, b: EvaluatedCandidate) =>
     allIds.every((id) => score(a, id) >= score(b, id)) &&
     allIds.some((id) => score(a, id) > score(b, id));
@@ -217,6 +206,8 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
     .map((r) => r.index);
   const allValIds = opts.validationRecords.map((r) => r.index);
   const rankIds = vSelIds.length ? vSelIds : allValIds;
+  // F0 can be smaller than the minibatch on small validation slices; budget checks must use what a screen really costs.
+  const screenSize = Math.max(1, Math.min(cfg.minibatchSize, f0.length));
   const budget = cfg.budgetMultiplier * opts.validationRecords.length;
   const maxStale = opts.maxStaleGenerations ?? 3;
   const maxBuilderCalls = opts.maxBuilderCalls ?? Infinity;
@@ -224,7 +215,7 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
   const builderAvailable = () => builderCalls < maxBuilderCalls;
   const callBuilder: BuilderFn = (req) => {
     builderCalls++;
-    return opts.builder(req);
+    return opts.builder({ ...req, signal: opts.signal });
   };
 
   let spent = 0;
@@ -234,6 +225,8 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
   const evalCache = new Map<string, Map<number, ItemEval>>();
   const indexCache = new Map<string, RetrievalIndex>();
   const allCands = new Map<string, EvaluatedCandidate>();
+  // Candidates that failed screening or regressed on the fold ladder are discarded, never reconsidered.
+  const rejected = new Set<string>();
 
   const register = (
     rawSpec: KgSpec,
@@ -359,7 +352,7 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
     let stale = 0;
 
     while (
-      budget - spent >= cfg.minibatchSize &&
+      budget - spent >= screenSize &&
       full.length &&
       stale < maxStale &&
       builderAvailable() &&
@@ -427,7 +420,7 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
         if (
           lastRejected &&
           builderAvailable() &&
-          budget - spent >= (proposals.length + 1) * cfg.minibatchSize
+          budget - spent >= (proposals.length + 1) * screenSize
         ) {
           const [fresh] = await callBuilder({
             operator: "build",
@@ -446,12 +439,12 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
       const survivors: Array<{ cand: EvaluatedCandidate; ref: EvaluatedCandidate; delta: number }> =
         [];
       for (const p of proposals) {
-        if (budget - spent < cfg.minibatchSize) break;
+        if (budget - spent < screenSize) break;
         const refEval = evalCache.get(p.ref.specHash)!;
         const mini = [
           ...f0.filter((i) => (refEval.get(i.index)?.score ?? 0) < 1),
           ...f0.filter((i) => (refEval.get(i.index)?.score ?? 0) >= 1),
-        ].slice(0, cfg.minibatchSize);
+        ].slice(0, screenSize);
         if (!(await evaluate(p.cand, mini))) break;
 
         const delta = pairedDelta(
@@ -464,6 +457,8 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
           (p.isCompress && delta >= 0 && p.cand.meanContextChars < p.ref.meanContextChars)
         ) {
           survivors.push({ cand: p.cand, ref: p.ref, delta });
+        } else {
+          rejected.add(p.cand.specHash);
         }
       }
 
@@ -483,6 +478,7 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
           climbed.push(...fold.map((i) => i.index));
           if (pairedDelta(evalCache.get(best.cand.specHash)!, refEval, climbed) < 0) {
             alive = false;
+            rejected.add(best.cand.specHash);
             break;
           }
         }
@@ -503,13 +499,15 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
     }
 
     // Spend leftover budget to complete the top partially evaluated candidate
-    const topPartial = R.first(
-      rankByShrunk(
-        Array.from(allCands.values()).filter(
-          (c) => !c.fullyEvaluated && c.evaluatedItemIds.size > 0,
-        ),
-      ),
-    );
+    const topPartial = opts.signal?.aborted
+      ? undefined
+      : R.first(
+          rankByShrunk(
+            Array.from(allCands.values()).filter(
+              (c) => !c.fullyEvaluated && !rejected.has(c.specHash) && c.evaluatedItemIds.size > 0,
+            ),
+          ),
+        );
     if (
       topPartial &&
       opts.validationRecords.length - topPartial.evaluatedItemIds.size <= budget - spent
