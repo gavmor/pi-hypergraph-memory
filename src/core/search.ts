@@ -25,14 +25,15 @@ import {
   type RetrievalScorer,
 } from "./types.js";
 
-function shuffleDeterministic<T>(items: readonly T[], rng: RandomGenerator): T[] {
-  const copy = [...items];
-  for (let i = copy.length - 1; i > 0; i--) {
-    const j = uniformInt(rng, 0, i);
-    [copy[i], copy[j]] = [copy[j]!, copy[i]!];
-  }
-  return copy;
-}
+const swapped = <T>(items: readonly T[], i: number, j: number): T[] =>
+  items.map((item, k) => (k === i ? items[j]! : k === j ? items[i]! : item));
+
+const shuffleDeterministic = <T>(items: readonly T[], rng: RandomGenerator): T[] =>
+  R.pipe(
+    R.range(1, items.length),
+    R.reverse(),
+    R.reduce((acc: T[], i) => swapped(acc, i, uniformInt(rng, 0, i)), [...items]),
+  );
 
 export function partitionValidationFolds(
   validation: readonly LabeledRecord[],
@@ -119,20 +120,32 @@ const pairedDelta = (
     return Math.sign(ca.score - cb.score);
   });
 
-function updateArchive(
+/**
+ * Archive = candidates that uniquely answer some item. When no candidate is the unique best on any
+ * item (ties everywhere, or one candidate tying each rival on different items), fall back to the
+ * Pareto-non-dominated set on the per-item score vector, so a dominant candidate is never dropped
+ * in favour of whichever happened to be evaluated first.
+ */
+export function updateArchive(
   full: readonly EvaluatedCandidate[],
   cache: Map<string, Map<number, ItemEval>>,
   allIds: readonly number[],
 ): EvaluatedCandidate[] {
   if (!full.length) return [];
+  const score = (c: EvaluatedCandidate, id: number) => cache.get(c.specHash)?.get(id)?.score ?? 0;
   const uniqueWinners = new Set<string>();
   for (const id of allIds) {
-    const maxScore = Math.max(...full.map((c) => cache.get(c.specHash)?.get(id)?.score ?? 0));
+    const maxScore = Math.max(...full.map((c) => score(c, id)));
     if (maxScore <= 0) continue;
-    const holders = full.filter((c) => (cache.get(c.specHash)?.get(id)?.score ?? 0) === maxScore);
+    const holders = full.filter((c) => score(c, id) === maxScore);
     if (holders.length === 1) uniqueWinners.add(holders[0]!.specHash);
   }
-  return uniqueWinners.size ? full.filter((c) => uniqueWinners.has(c.specHash)) : [full[0]!];
+  if (uniqueWinners.size) return full.filter((c) => uniqueWinners.has(c.specHash));
+
+  const dominates = (a: EvaluatedCandidate, b: EvaluatedCandidate) =>
+    allIds.every((id) => score(a, id) >= score(b, id)) &&
+    allIds.some((id) => score(a, id) > score(b, id));
+  return full.filter((c) => !full.some((o) => o !== c && dominates(o, c)));
 }
 
 function sampleFrontierParent(
@@ -188,6 +201,8 @@ export interface SearchOptions {
   onProgress?: (p: SearchProgress) => void;
   /** Stop after this many consecutive generations that spend no executor budget (e.g. builder keeps repeating itself). Default 3. */
   maxStaleGenerations?: number;
+  /** Hard cap on builder invocations (builder tokens dominate cost); unlimited when omitted. */
+  maxBuilderCalls?: number;
 }
 
 export async function runEvolutionarySearch(opts: SearchOptions): Promise<EvolutionResult> {
@@ -204,6 +219,13 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
   const rankIds = vSelIds.length ? vSelIds : allValIds;
   const budget = cfg.budgetMultiplier * opts.validationRecords.length;
   const maxStale = opts.maxStaleGenerations ?? 3;
+  const maxBuilderCalls = opts.maxBuilderCalls ?? Infinity;
+  let builderCalls = 0;
+  const builderAvailable = () => builderCalls < maxBuilderCalls;
+  const callBuilder: BuilderFn = (req) => {
+    builderCalls++;
+    return opts.builder(req);
+  };
 
   let spent = 0;
   let gen = 0;
@@ -315,8 +337,8 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
 
   try {
     // Seed with 2 diverse builds evaluated on all of V
-    for (let d = 0; d < cfg.seedBuilds; d++) {
-      const [spec] = await opts.builder({
+    for (let d = 0; d < cfg.seedBuilds && builderAvailable(); d++) {
+      const [spec] = await callBuilder({
         operator: "build",
         directiveIndex: d,
         trainRecords: opts.trainRecords,
@@ -340,6 +362,7 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
       budget - spent >= cfg.minibatchSize &&
       full.length &&
       stale < maxStale &&
+      builderAvailable() &&
       !opts.signal?.aborted
     ) {
       gen++;
@@ -353,7 +376,7 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
         ref: EvaluatedCandidate;
         isCompress: boolean;
       }> = [];
-      const revs = await opts.builder({
+      const revs = await callBuilder({
         operator: isCompress ? "compress" : "mutate",
         parentSpec: parent.spec,
         failurePack: isCompress ? undefined : pack,
@@ -399,8 +422,14 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
           }
         }
 
-        if (lastRejected) {
-          const [fresh] = await opts.builder({
+        // A fresh restart build is only worth its cost if the remaining budget can screen it
+        // alongside the proposals already queued.
+        if (
+          lastRejected &&
+          builderAvailable() &&
+          budget - spent >= (proposals.length + 1) * cfg.minibatchSize
+        ) {
+          const [fresh] = await callBuilder({
             operator: "build",
             directiveIndex: gen % 4,
             trainRecords: opts.trainRecords,

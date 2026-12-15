@@ -21,6 +21,7 @@ import {
   computeShrunkMean,
   partitionValidationFolds,
   runEvolutionarySearch,
+  updateArchive,
 } from "../src/core/search.js";
 import { computeSharedAffixes, createTextRanker, stripAffixes } from "../src/core/similarity.js";
 import type {
@@ -75,6 +76,15 @@ describe("normalize", () => {
     expect(canonicalizeLabel("label: vehicle (road)", LABELS)).toBe("vehicle");
     expect(canonicalizeLabel("spaceship", LABELS)).toBeNull();
     expect(canonicalizeLabel(" open  label ")).toBe("open label"); // no closed set: pass through
+  });
+
+  test("containment must be unambiguous and long enough", () => {
+    expect(canonicalizeLabel("a", LABELS)).toBeNull(); // too short to contain-match
+    expect(canonicalizeLabel("a", ["a", "b"])).toBe("a"); // exact still wins
+    const diseases = ["peptic ulcer disease", "ulcerative colitis"];
+    expect(canonicalizeLabel("peptic ulcer", diseases)).toBe("peptic ulcer disease");
+    expect(canonicalizeLabel("ulcer", diseases)).toBeNull(); // matches both -> ambiguous
+    expect(canonicalizeLabel("盗窃", ["盗窃罪", "诈骗罪"])).toBe("盗窃罪"); // 2-char CJK allowed
   });
 
   test("applies Table C.2 caps and drops unknown labels and self/unknown distinguish targets", () => {
@@ -300,6 +310,20 @@ describe("executor", () => {
     expect(multiLabelAtomicF1Scorer("", ["fruit"])).toBe(0);
   });
 
+  test("an aborted outer signal stops the retry loop instead of burning every attempt", async () => {
+    const ctl = new AbortController();
+    let calls = 0;
+    const failing: ExecutorFn = async () => {
+      calls++;
+      ctl.abort();
+      throw new Error("boom");
+    };
+    await expect(
+      callExecutorWithRetry(failing, "p", { maxRetries: 10, signal: ctl.signal }),
+    ).rejects.toThrow();
+    expect(calls).toBe(1);
+  });
+
   test("passes deterministic call options and the abort signal to the executor", async () => {
     let seen: Parameters<ExecutorFn>[1] | undefined;
     const out = await callExecutorWithRetry(async (_p, o) => ((seen = o), "ok"), "prompt", {
@@ -368,6 +392,44 @@ describe("crossover", () => {
     ]);
     const pair = selectLeastOverlappingPair([c("a"), c("b"), c("c")], scores, [1, 2, 3]);
     expect(pair?.map((x) => x.specHash)).toContain("c");
+  });
+});
+
+describe("archive", () => {
+  const cand = (h: string) => ({ specHash: h }) as EvaluatedCandidate;
+  const cache = (rows: Record<string, number[]>) =>
+    new Map(
+      Object.entries(rows).map(([h, s]) => [
+        h,
+        new Map(
+          s.map((v, i) => [i, { score: v, predicted: "", contextChars: 0, goldInContext: false }]),
+        ),
+      ]),
+    );
+
+  test("falls back to the dominant candidate, not the first evaluated, when no candidate is a unique winner", () => {
+    const c = cache({ B: [1, 1, 0], C: [0, 0, 1], A: [1, 1, 1] });
+    expect(
+      updateArchive([cand("B"), cand("C"), cand("A")], c, [0, 1, 2]).map((x) => x.specHash),
+    ).toEqual(["A"]);
+  });
+
+  test("keeps every candidate when none dominates, and unique winners when they exist", () => {
+    expect(
+      updateArchive([cand("X"), cand("Y")], cache({ X: [1, 1], Y: [1, 1] }), [0, 1]).map(
+        (x) => x.specHash,
+      ),
+    ).toEqual(["X", "Y"]);
+    expect(
+      updateArchive([cand("X"), cand("Y")], cache({ X: [1, 0], Y: [0, 1] }), [0, 1]).map(
+        (x) => x.specHash,
+      ),
+    ).toEqual(["X", "Y"]);
+    expect(
+      updateArchive([cand("X"), cand("Y")], cache({ X: [1, 1], Y: [0, 1] }), [0, 1]).map(
+        (x) => x.specHash,
+      ),
+    ).toEqual(["X"]);
   });
 });
 
@@ -471,6 +533,38 @@ describe("search", () => {
     expect(result.budget).toBeCloseTo(44);
     expect(result.spentEvaluations).toBeLessThanOrEqual(44);
     expect(result.winner.fullyEvaluated).toBe(true);
+  });
+
+  test("maxBuilderCalls caps builder invocations", async () => {
+    let calls = 0;
+    const builder: BuilderFn = async (req) => {
+      calls++;
+      return req.operator === "build"
+        ? [{ ...SPEC, rules: [`d${req.directiveIndex}`] }]
+        : [withMagic(req.parentSpec!)];
+    };
+    await run(builder, { maxBuilderCalls: 3 });
+    expect(calls).toBeLessThanOrEqual(3);
+  });
+
+  test("no fresh restart build when the remaining budget cannot screen it", async () => {
+    const freshBuilds: number[] = [];
+    let mutates = 0;
+    const builder: BuilderFn = async (req) => {
+      if (req.operator === "build") {
+        if ((req.directiveIndex ?? 0) >= 2) freshBuilds.push(req.directiveIndex!);
+        return [{ ...SPEC, rules: [`d${req.directiveIndex}`] }];
+      }
+      mutates++;
+      if (mutates === 1) return []; // gen 1: nothing proposed, so gen 2 would normally restart
+      return [withMagic(req.parentSpec!), { ...withMagic(req.parentSpec!), rules: ["other"] }];
+    };
+    // budget 2.5*40 = 100: two seeds use 80, leaving 20 < (2 queued + 1) * 10
+    await run(builder, {
+      config: { executorMaxRetries: 0, crossoverProb: 0, budgetMultiplier: 2.5 },
+    });
+    expect(mutates).toBeGreaterThanOrEqual(2);
+    expect(freshBuilds).toEqual([]);
   });
 
   test("fails loudly when no candidate can be fully evaluated", async () => {

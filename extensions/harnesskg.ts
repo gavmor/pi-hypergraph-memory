@@ -54,6 +54,9 @@ interface EvolveConfig {
     scoring?: keyof typeof SCORERS;
     /** Constant overrides for ablations. */
     config?: Partial<HarnessConfig>;
+    /** Hard cap on builder turns; set small for a first smoke run. */
+    maxBuilderCalls?: number;
+    maxStaleGenerations?: number;
   };
 }
 
@@ -267,6 +270,10 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
         ...(s.retrievalScorer ? { retrievalScorer: s.retrievalScorer } : {}),
         ...(s.labelFieldName ? { labelFieldName: s.labelFieldName } : {}),
         ...(s.config ? { config: s.config } : {}),
+        ...(s.maxBuilderCalls !== undefined ? { maxBuilderCalls: s.maxBuilderCalls } : {}),
+        ...(s.maxStaleGenerations !== undefined
+          ? { maxStaleGenerations: s.maxStaleGenerations }
+          : {}),
         scorer: SCORERS[s.scoring ?? "exact"],
         executor: createExecutor(ctx, cfg.executorModel),
         builder: createPiCliBuilder(pi, {

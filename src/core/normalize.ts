@@ -21,7 +21,12 @@ export const truncateText = (s: string, max: number): string => {
 export const normalizeLabelValue = (label: LabelValue): string[] =>
   R.unique((Array.isArray(label) ? label : [label]).map(normalizeText).filter(Boolean));
 
-/** Closed-label canonicalization: exact CI match -> closest-length CI containment -> drop. */
+/**
+ * Closed-label canonicalization (Appendix C.2): exact case-insensitive match, then containment
+ * in either direction, then drop. Containment must be unambiguous (exactly one closed label
+ * matches) and the name must be long enough to be meaningful (3 chars, or 2 for CJK), so a
+ * stray "a" cannot silently map onto some label.
+ */
 export function canonicalizeLabel(raw: string, closedLabels?: readonly string[]): string | null {
   const clean = normalizeText(raw);
   if (!clean) return null;
@@ -32,14 +37,15 @@ export function canonicalizeLabel(raw: string, closedLabels?: readonly string[])
   const exact = normalized.find((c) => c.toLowerCase() === lower);
   if (exact) return exact;
 
-  return (
-    R.pipe(
-      normalized,
-      R.filter((c) => c.toLowerCase().includes(lower) || lower.includes(c.toLowerCase())),
-      R.sortBy((c) => Math.abs(c.length - clean.length)),
-      R.first(),
-    ) ?? null
+  const minContainmentLen = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(clean)
+    ? 2
+    : 3;
+  if (clean.length < minContainmentLen) return null;
+
+  const matches = normalized.filter(
+    (c) => c.toLowerCase().includes(lower) || lower.includes(c.toLowerCase()),
   );
+  return matches.length === 1 ? matches[0]! : null;
 }
 
 const RawDistinguishSchema = z.union([
