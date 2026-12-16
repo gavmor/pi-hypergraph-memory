@@ -1,6 +1,6 @@
 {
   "name": "pi-hypergraph-memory",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "HarnessKG hypergraph memory for Pi: deterministic kernel, leakage-guarded builder, frozen-memory serving.",
   "keywords": [
     "pi-package"

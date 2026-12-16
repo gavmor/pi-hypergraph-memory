@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.1.1]
+
+- Fixed: `pi install` failed with `lefthook: not found` unless `lefthook` was on `PATH`, because a `prepare` script ran `lefthook install` on every install. Installing the package now runs no lifecycle scripts; contributors run `bun run hooks` once per clone.
+- Docs: README attribution and citation for the HarnessKG paper.
+
 ## [0.1.0]
 
 - Initial release: deterministic HarnessKG kernel, Pi extension (compile/render tools, `/hkg-freeze`, `/hkg-evolve`, leakage guard), `harnesskg-builder` skill, and `/hkg-build`, `/hkg-mutate`, `/hkg-compress` prompts.
