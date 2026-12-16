@@ -271,6 +271,11 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
     const ctl = new AbortController();
     running = ctl;
     const status = (text?: string) => ctx.ui.setStatus("harnesskg-evolve", text);
+    // Print mode renders no notifications, so a failure there would exit 0 with no trace.
+    const notify = (message: string, level: "info" | "warning" | "error") => {
+      ctx.ui.notify(message, level);
+      if (!ctx.hasUI) process.stderr.write(`[hkg] ${level}: ${message}\n`);
+    };
     const priorLocks = state.lockedPaths;
     try {
       const cfg = parseEvolveConfig(JSON.parse(await readFile(configPath, "utf8")));
@@ -356,17 +361,17 @@ export default function harnessKgExtension(pi: ExtensionAPI) {
         workRoot,
         diagnostics: result.diagnostics,
       });
-      ctx.ui.notify(
+      notify(
         `HarnessKG search ${ctl.signal.aborted ? "cancelled (best so far)" : "done"}: selection ${result.winnerSelectionScore.toFixed(3)} (raw ${result.winnerRawValScore.toFixed(3)}) in ${result.spentEvaluations}/${result.budget} calls -> ${resolve(outDir, "graph.json")}`,
         "info",
       );
       const d = result.diagnostics;
-      ctx.ui.notify(
+      notify(
         `HKG diagnostics: executor parsed ${d.executor.parsed}/${d.executor.calls} (${d.executor.repaired} repaired), traversal fired ${d.traversal.fired}/${d.traversal.scored}, builder ${d.builder.calls} calls / ${d.builder.proposed} specs (${d.builder.duplicates} duplicates); per-candidate detail and staged builder dirs (${workRoot}) in search_result.json`,
         "info",
       );
     } catch (e) {
-      ctx.ui.notify(`/hkg-evolve failed: ${e instanceof Error ? e.message : e}`, "error");
+      notify(`/hkg-evolve failed: ${e instanceof Error ? (e.stack ?? e.message) : e}`, "error");
     } finally {
       running = null;
       state = { ...state, lockedPaths: priorLocks };

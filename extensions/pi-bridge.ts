@@ -13,6 +13,11 @@ export const PACKAGE_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 /** Frozen executor: direct provider call, independent of the interactive session. Retry/timeout are applied by the kernel. */
 export function createExecutor(ctx: ExtensionContext, modelRef: string): ExecutorFn {
+  // Older Pi hosts lack this API; discovering that after a multi-minute builder turn wastes the run.
+  if (typeof ctx.modelRegistry.complete !== "function")
+    throw new Error(
+      "this Pi host has no modelRegistry.complete(); run with @earendil-works/pi-coding-agent >= 1.10 (node_modules/.bin/pi)",
+    );
   const slash = modelRef.indexOf("/");
   const model =
     slash > 0
