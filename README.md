@@ -97,3 +97,25 @@ bun test
 ## Reconstructed details
 
 The kernel follows the library-backed design brief. Pi-side pieces it did not specify were chosen here: the prompt-template wording (Listings D.2/D.3), the build-directive emphases used for diverse seed builds (`extensions/pi-bridge.ts`), and the `maxStaleGenerations` stop (default 3) that ends a search whose builder keeps returning duplicate specs.
+
+## Attribution
+
+This package is an independent TypeScript implementation of **HarnessKG** packaged for [Pi](https://pi.dev), based on:
+
+> João Viterbo Vieira, José P. Carvalho, and A. Pedro Aguiar. _HarnessKG: Evolving Hypergraph Memory for LLM Context Engineering_. Faculty of Engineering & SYSTEC-ARISE, University of Porto, 2026. [arXiv:2612.19018](https://arxiv.org/abs/2612.19018)
+
+All credit for the hypergraph memory representation, compilation schema, gated retrieval and rendering pipeline, and leakage-controlled evolutionary search belongs to the original authors. This repository is unaffiliated with them and reimplements the method from the paper specification with Pi-specific adaptations (a TypeScript kernel, Pi extension/skill/prompt packaging, and run controls such as `maxBuilderCalls` and `variantsPerMutate`).
+
+_Not to be confused with [`wentinghu2025/harnesskg`](https://github.com/wentinghu2025/harnesskg), a separate RDF/OWL ontology project for multi-agent frameworks that shares the same name._
+
+### Citation
+
+```bibtex
+@article{vieira2026harnesskg,
+  title   = {HarnessKG: Evolving Hypergraph Memory for LLM Context Engineering},
+  author  = {Vieira, Jo{\~a}o Viterbo and Carvalho, Jos{\'e} P. and Aguiar, A. Pedro},
+  journal = {arXiv preprint arXiv:2612.19018},
+  year    = {2026},
+  url     = {https://arxiv.org/abs/2612.19018}
+}
+```
