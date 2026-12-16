@@ -18,7 +18,7 @@
     "test": "bun test",
     "lint": "oxlint",
     "fmt": "oxfmt",
-    "prepare": "lefthook install"
+    "hooks": "lefthook install"
   },
   "dependencies": {
     "cockatiel": "^3.2.1",

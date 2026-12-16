@@ -90,9 +90,12 @@ The executor is called directly at temperature 0, independent of the interactive
 
 ```bash
 bun install
+bun run hooks      # once per clone: installs the lefthook pre-commit checks (dev only)
 bun run typecheck
 bun test
 ```
+
+`lefthook` is a devDependency and is not run on install, so `pi install` of this package needs no dev tooling.
 
 ## Reconstructed details
 
