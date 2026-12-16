@@ -719,6 +719,35 @@ describe("search", () => {
     expect(c.vSel.score).not.toBeNull();
   });
 
+  test("variantsPerMutate asks the builder for that many variants and screens no more", async () => {
+    const asked: Array<number | undefined> = [];
+    const builder: BuilderFn = async (req) => {
+      if (req.operator === "build") return [{ ...SPEC, rules: [`d${req.directiveIndex}`] }];
+      asked.push(req.variantCount);
+      const p = req.parentSpec!;
+      // Over-delivers: a builder that ignores the count must not get extra proposals screened.
+      return [
+        { ...p, rules: ["a"] },
+        { ...p, rules: ["b"] },
+        { ...p, rules: ["c"] },
+      ];
+    };
+    const result = await run(builder, {
+      maxBuilderCalls: 3,
+      config: {
+        executorMaxRetries: 0,
+        crossoverProb: 0,
+        budgetMultiplier: 6,
+        variantsPerMutate: 1,
+      },
+    });
+    expect(asked).toEqual([1]);
+    expect(result.diagnostics.builder.proposed).toBe(3); // 2 seeds + 1 variant
+    await expect(run(builder, { config: { variantsPerMutate: 0 } })).rejects.toThrow(
+      /variantsPerMutate/,
+    );
+  });
+
   test("smoke recipe budget: 3|V| cannot promote a mutation, 4|V| can (2 seeds + 3 screens + 1 climb)", async () => {
     const small = val.slice(0, 20); // kappa = 10: screens cost 10, a climb after the screen costs 10
     const builder: BuilderFn = async (req) => {

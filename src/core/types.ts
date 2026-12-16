@@ -36,6 +36,8 @@ export const DEFAULTS = {
   minibatchSize: 10,
   maxFoldSize: 25,
   crossoverProb: 0.6,
+  /** Variants requested per mutate turn (compress is fixed at 3). Fewer cuts builder output tokens; the paper uses 3. */
+  variantsPerMutate: 3,
   shrinkagePseudoCount: 8,
   maxFailurePackItems: 40,
   maxConfusionPairs: 20,
@@ -185,6 +187,8 @@ export type BuilderOperator = "build" | "mutate" | "compress";
 export type BuilderFn = (req: {
   operator: BuilderOperator;
   directiveIndex?: number;
+  /** mutate only: how many variant specs to write (at least 1). */
+  variantCount?: number;
   parentSpec?: KgSpec;
   failurePack?: FailurePack;
   trainRecords: readonly LabeledRecord[];

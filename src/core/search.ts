@@ -212,6 +212,8 @@ export interface SearchOptions {
 
 export async function runEvolutionarySearch(opts: SearchOptions): Promise<EvolutionResult> {
   const cfg = resolveConfig(opts.config);
+  if (!Number.isInteger(cfg.variantsPerMutate) || cfg.variantsPerMutate < 1)
+    throw new Error(`variantsPerMutate must be a positive integer, got ${cfg.variantsPerMutate}`);
   const seed = opts.seed ?? 42;
   const rng = xoroshiro128plus(seed);
   const folds = partitionValidationFolds(opts.validationRecords, seed, cfg.maxFoldSize);
@@ -489,12 +491,13 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
       }> = [];
       const revs = await callBuilder({
         operator: isCompress ? "compress" : "mutate",
+        ...(isCompress ? {} : { variantCount: cfg.variantsPerMutate }),
         parentSpec: parent.spec,
         failurePack: isCompress ? undefined : pack,
         trainRecords: opts.trainRecords,
         closedLabels: opts.closedLabels,
       });
-      for (const r of revs.slice(0, 3)) {
+      for (const r of revs.slice(0, isCompress ? 3 : cfg.variantsPerMutate)) {
         const c = register(r, {
           operator: isCompress ? "compress" : "mutate",
           parentHashes: [parent.specHash],

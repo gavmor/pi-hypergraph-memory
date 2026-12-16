@@ -67,7 +67,7 @@ const jsonl = (rows: readonly LabeledRecord[]) =>
   rows.map((r) => JSON.stringify({ index: r.index, text: r.text, label: r.label })).join("\n") +
   "\n";
 
-const MUTATION_VARIANTS = 3; // the kernel keeps at most 3 revisions per generation
+const DEFAULT_MUTATION_VARIANTS = 3;
 const COMPRESS_PERCENTS = [10, 20, 30];
 
 /**
@@ -107,12 +107,10 @@ export function createPiCliBuilder(pi: ExtensionAPI, o: PiCliBuilderOptions): Bu
           pack.confusionPairs.map((p) => `${p.count}x ${p.gold} -> ${p.predicted}`).join("\n") +
             "\n",
         );
+        const variants = req.variantCount ?? DEFAULT_MUTATION_VARIANTS;
         template = "hkg-mutate.md";
-        prompt = `/hkg-mutate ${o.taskFamily ?? "discriminative"} ${MUTATION_VARIANTS}`;
-        outputs = Array.from(
-          { length: MUTATION_VARIANTS },
-          (_, i) => `kg_spec_variant_${i + 1}.json`,
-        );
+        prompt = `/hkg-mutate ${o.taskFamily ?? "discriminative"} ${variants}`;
+        outputs = Array.from({ length: variants }, (_, i) => `kg_spec_variant_${i + 1}.json`);
       } else {
         template = "hkg-compress.md";
         prompt = `/hkg-compress ${COMPRESS_PERCENTS.join(" ")}`;
