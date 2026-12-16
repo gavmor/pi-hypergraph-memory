@@ -2,8 +2,9 @@
  * Pi-specific implementations of the kernel's ExecutorFn / BuilderFn seams.
  * Everything vendor-coupled lives here; src/core stays Pi-free.
  */
+import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { normalizeLabelValue } from "../src/core/normalize.js";
@@ -66,6 +67,24 @@ export interface PiCliBuilderOptions {
 const jsonl = (rows: readonly LabeledRecord[]) =>
   rows.map((r) => JSON.stringify({ index: r.index, text: r.text, label: r.label })).join("\n") +
   "\n";
+
+/**
+ * Re-invoke the Pi that is running this extension, not whatever `pi` is first on PATH: an older PATH Pi
+ * does not expand `${n:-default}` in prompt templates, so builder turns silently ignored their arguments.
+ * Mirrors getPiInvocation in Pi's examples/extensions/subagent.
+ */
+export function getPiInvocation(args: string[]): { command: string; args: string[] } {
+  const script = process.argv[1];
+  // Bun-compiled binaries report an embedded entry such as "/$bunfs/root/..." (POSIX) or "B:/~BUN/root/..." (Windows).
+  const embedded =
+    script !== undefined &&
+    (script.startsWith("/$bunfs/root/") || /^[A-Za-z]:[\\/]~BUN[\\/]root[\\/]/.test(script));
+  if (script && !embedded && existsSync(script))
+    return { command: process.execPath, args: [script, ...args] };
+  const exec = basename(process.execPath).toLowerCase();
+  if (!/^(node|bun)(\.exe)?$/.test(exec)) return { command: process.execPath, args };
+  return { command: "pi", args };
+}
 
 const DEFAULT_MUTATION_VARIANTS = 3;
 const COMPRESS_PERCENTS = [10, 20, 30];
@@ -135,7 +154,8 @@ export function createPiCliBuilder(pi: ExtensionAPI, o: PiCliBuilderOptions): Bu
       ...(o.thinking ? ["--thinking", o.thinking] : []),
       prompt,
     ];
-    const res = await pi.exec("pi", args, {
+    const invocation = getPiInvocation(args);
+    const res = await pi.exec(invocation.command, invocation.args, {
       cwd: dir,
       timeout: o.timeoutMs ?? 20 * 60_000,
       ...(req.signal ? { signal: req.signal } : {}),
