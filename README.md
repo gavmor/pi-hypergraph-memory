@@ -72,7 +72,7 @@ Data files are JSONL: `{"index"?, "text", "label"}` (`label` may be a string arr
 
 Builder turns are headless `pi -p` runs in a staged workspace holding only `train.jsonl`, `labels.txt`, and (for mutation) the parent spec plus F0 failures, so V_sel is unreachable by construction. Staging happens in a fresh temp directory (`workDir` overrides it) so a builder's `ls ..` never lands beside the raw dataset or test split. This is staging, not a sandbox: the builder subprocess runs with `--no-extensions`, so the leakage guard does not apply there, and an absolute path guess would still resolve.
 
-`search_result.json` includes a `diagnostics` block: builder calls and duplicate proposals; executor calls with `parsed` (a `final_answer` was recovered) and `repaired` (reply was not strict JSON); how often graph traversal fired against the flat path; and per candidate the entry counts before and after `normalizeSpec`, exemplar indices that did not resolve against `train.jsonl`, and confusion density versus the 0.5 gate.
+`search_result.json` includes a `diagnostics` block: builder calls and duplicate proposals; executor calls with `parsed` (a `final_answer` was recovered) and `repaired` (reply was not strict JSON); how often graph traversal fired against the flat path; and per candidate the F0 and V_sel mean scores (to tell F0 overfitting from real gains), the entry counts before and after `normalizeSpec`, exemplar indices that did not resolve against `train.jsonl`, and confusion density versus the 0.5 gate.
 
 The executor is called directly at temperature 0, independent of the interactive session.
 
