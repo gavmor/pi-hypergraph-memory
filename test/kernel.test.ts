@@ -713,6 +713,10 @@ describe("search", () => {
     expect(c.normalized.exemplars - c.compiledExemplars).toBe(1); // index 777 is not in train
     expect(c.confusionDensity).toBeCloseTo(2 / 3);
     expect(c.executorCalls).toBe(40);
+    // A fully evaluated candidate has scores on both folds, and the folds partition V.
+    expect(c.f0.items + c.vSel.items).toBe(40);
+    expect(c.f0.score).not.toBeNull();
+    expect(c.vSel.score).not.toBeNull();
   });
 
   test("smoke recipe budget: 3|V| cannot promote a mutation, 4|V| can (2 seeds + 3 screens + 1 climb)", async () => {

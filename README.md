@@ -21,6 +21,8 @@ HarnessKG as a [Pi](https://github.com/earendil-works/pi) package: a determinist
 | `skills/harnesskg-builder/` | Builder skill + schema/mutation references                                                                |
 | `prompts/hkg-*.md`          | `/hkg-build`, `/hkg-mutate`, `/hkg-compress`                                                              |
 
+Requires Pi (`@earendil-works/pi-coding-agent`) 1.10 or newer; older hosts lack `modelRegistry.complete()` and `/hkg-evolve` stops at start-up with a message saying so. The peer dependency stays `*` because Pi does not install peers for managed packages.
+
 `src/core` has no Pi imports. Runtime libraries are ordinary `dependencies` (Pi installs them with the package); the Pi packages are `peerDependencies` (`*`) and dev-only for typechecking.
 
 ## Use

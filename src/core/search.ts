@@ -229,7 +229,8 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
   const maxBuilderCalls = opts.maxBuilderCalls ?? Infinity;
   let builderCalls = 0;
   const trainIndices = new Set(opts.trainRecords.map((r) => r.index));
-  const candDiag = new Map<string, CandidateDiagnostics>();
+  // Fold scores are derived from evalCache at snapshot time, so they are not stored.
+  const candDiag = new Map<string, Omit<CandidateDiagnostics, "f0" | "vSel">>();
   const builderStats = { proposed: 0, duplicates: 0 };
   const builderTurns: BuilderTurn[] = [];
   const limit = pLimit(Math.max(1, opts.executorConcurrency ?? 4));
@@ -239,11 +240,23 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
   let spent = 0;
   let gen = 0;
 
+  const foldScore = (hash: string, ids: readonly number[]) => {
+    const m = evalCache.get(hash);
+    const scores = ids.map((id) => m?.get(id)?.score).filter(R.isNonNullish);
+    return { score: scores.length ? R.sum(scores) / scores.length : null, items: scores.length };
+  };
   const snapshotDiagnostics = (): EvolutionDiagnostics => ({
     builder: { calls: builderCalls, ...builderStats, turns: [...builderTurns] },
     executor: { ...executorStats, unparsedSamples: [...executorStats.unparsedSamples] },
     traversal: { ...traversalStats },
-    candidates: [...candDiag.values()].map((c) => ({ ...c })),
+    candidates: [...candDiag.values()].map((c) => ({
+      ...c,
+      f0: foldScore(
+        c.specHash,
+        f0.map((r) => r.index),
+      ),
+      vSel: foldScore(c.specHash, rankIds),
+    })),
   });
   const progress = (message: string) => {
     if (opts.onProgress) {

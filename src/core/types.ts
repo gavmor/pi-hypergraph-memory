@@ -231,6 +231,10 @@ export interface CandidateDiagnostics {
   repaired: number;
   /** Scored items whose retrieval ran graph traversal instead of the flat path. */
   traversalFired: number;
+  /** Mean score and item count on F0 (the fold the builder saw failures from); null when unevaluated. */
+  f0: { score: number | null; items: number };
+  /** Mean score and item count on the ranking fold (V_sel, or all of V when there is none). */
+  vSel: { score: number | null; items: number };
 }
 
 export interface BuilderTurn {
