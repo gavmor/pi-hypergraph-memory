@@ -143,3 +143,7 @@ _Not to be confused with [`wentinghu2025/harnesskg`](https://github.com/wentingh
   url     = {https://arxiv.org/abs/2612.19018}
 }
 ```
+
+## License
+
+[MIT](LICENSE).

@@ -1,7 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.0]
 
+- Added: MIT `LICENSE`, and `"license": "MIT"` in `package.json`.
 - Added: `/hkg-online <config.json>` runs the paper's streaming variant (Appendix A.2): memory starts empty, each item is answered before its label is revealed, and the builder revises the graph every 10 items. `/hkg-stop` cancels it and keeps the scores so far.
 - Changed: the kernel's `runOnlineStream` takes `signal` and `onProgress`, asks the builder for one variant per revision, and no longer loses the stream to one failed executor call or builder turn.
 
