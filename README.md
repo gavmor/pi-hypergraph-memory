@@ -38,6 +38,8 @@ pi -e ./                       # load without touching settings; /reload after e
 | `/hkg-unfreeze`                              | Detach it                                                                                    |
 | `/hkg-lock <path>...` / `/hkg-unlock`        | Block `read`/`edit`/`write`/`grep`/`find`/`ls`/`bash` access to V_sel and test paths         |
 | `/hkg-evolve <config.json>`                  | Run the evolutionary search (locks `valPath`/`testPath` for the run)                         |
+| `/hkg-online <config.json>`                  | Run the streaming variant: answer each item, then reveal its label (locks `streamPath`)      |
+| `/hkg-stop`                                  | Cancel a running `/hkg-evolve` or `/hkg-online`, keeping the result so far                   |
 | `/hkg-build`, `/hkg-mutate`, `/hkg-compress` | Builder prompts (also used headlessly by `/hkg-evolve`)                                      |
 
 ### `/hkg-evolve` config
@@ -75,6 +77,25 @@ Builder turns are headless `pi -p` runs in a staged workspace holding only `trai
 `search_result.json` includes a `diagnostics` block: builder calls and duplicate proposals; executor calls with `parsed` (a `final_answer` was recovered) and `repaired` (reply was not strict JSON); how often graph traversal fired against the flat path; and per candidate the F0 and V_sel mean scores (to tell F0 overfitting from real gains), the entry counts before and after `normalizeSpec`, exemplar indices that did not resolve against `train.jsonl`, and confusion density versus the 0.5 gate.
 
 The executor is called directly at temperature 0, independent of the interactive session.
+
+### `/hkg-online` config
+
+The streaming variant (the paper's Appendix A.2) starts with an empty memory and reads no train or validation split. Each item of `streamPath` is answered and scored before its label is revealed; the revealed example enters the graph at once, and the builder revises the specification every 10 items (`onlineRevisionInterval`). There is no population, archive or validation selection, so the reported accuracy covers the whole stream, the learning period included.
+
+```json
+{
+  "streamPath": "stream.jsonl",
+  "outDir": "out-online",
+  "dataset": "s2d",
+  "executorModel": "anthropic/claude-3-5-haiku-latest",
+  "builderModel": "anthropic/claude-sonnet-4-5",
+  "search": { "scoring": "exact", "config": { "onlineRevisionInterval": 10 } }
+}
+```
+
+Items are answered in file order, so shuffle the file beforehand. `labelsPath`, `workDir`, `builderThinking`, `taskFamily`, `search.retrievalScorer` and `search.labelFieldName` mean what they do for `/hkg-evolve`. Without `labelsPath` the label set is whatever the stream has revealed so far. A stream of N items takes `ceil(N / 10) - 1` builder turns, each asked for one specification. An executor call that fails after its retries scores that item 0, and a failed builder turn keeps the current specification; neither ends the stream.
+
+The run writes `online_result.json` (per-item predictions and scores, builder revisions with their timings), the final `kg_spec.json` and `graph.json`, and `progress.jsonl` with one line per scored item, which survives a killed run.
 
 ### Inference-only consumers
 

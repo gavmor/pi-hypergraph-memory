@@ -27,6 +27,7 @@ import {
   computeShrunkMean,
   partitionValidationFolds,
   runEvolutionarySearch,
+  runOnlineStream,
   updateArchive,
 } from "../src/core/search.js";
 import { computeSharedAffixes, createTextRanker, stripAffixes } from "../src/core/similarity.js";
@@ -877,5 +878,113 @@ describe("search", () => {
 
   test("fails loudly when no candidate can be fully evaluated", async () => {
     await expect(run(async () => [])).rejects.toThrow(/no candidate was fully evaluated/);
+  });
+});
+
+describe("online stream", () => {
+  // 35 items: every body four times over, so each text recurs after its label was revealed.
+  const stream: LabeledRecord[] = Array.from({ length: 35 }, (_, i) => ({
+    index: i,
+    text: train[i % train.length]!.text,
+    label: train[i % train.length]!.label,
+  }));
+
+  // Lookup executor: answers with the label of a remembered case whose text equals the problem.
+  const lookup: ExecutorFn = async (prompt) => {
+    const problem = /\*\*Problem:\*\*\n(.*)/.exec(prompt)![1]!;
+    const lines = prompt.slice(0, prompt.indexOf("**Problem:**")).split("\n");
+    const at = lines.indexOf(`Case: ${problem}`);
+    const answer = at < 0 ? "unknown" : lines[at + 1]!.replace(/^[^:]*:\s*/, "");
+    return JSON.stringify({ reasoning: "", final_answer: answer });
+  };
+  const run = (extra: Partial<Parameters<typeof runOnlineStream>[0]> = {}) =>
+    runOnlineStream({
+      stream,
+      closedLabels: LABELS,
+      builder: async () => [],
+      executor: lookup,
+      scorer: exactLabelScorer,
+      config: { executorMaxRetries: 0 },
+      ...extra,
+    });
+
+  test("an item is answered before its label is revealed, and the revealed example serves the next items at once", async () => {
+    const builderCalls: number[] = [];
+    const res = await run({
+      stream: stream.slice(0, 9 + 4),
+      // Longer than the stream, so no builder turn can be what makes the repeats answerable.
+      config: { executorMaxRetries: 0, onlineRevisionInterval: 50 },
+      builder: async (req) => {
+        builderCalls.push(req.trainRecords.length);
+        return [];
+      },
+    });
+    expect(res.predictions.map((p) => p.score)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1]);
+    expect(res.predictions[0]!.contextChars).toBe(0);
+    expect(builderCalls).toEqual([]);
+    expect(res.meanScore).toBeCloseTo(4 / 13, 10);
+    expect(res.cancelled).toBe(false);
+  });
+
+  test("the builder revises every interval from revealed items only; a failed turn is retried as a build and the stream goes on", async () => {
+    const calls: Array<{ operator: string; variants: number | undefined; seen: number[] }> = [];
+    const res = await run({
+      builder: async (req) => {
+        calls.push({
+          operator: req.operator,
+          variants: req.variantCount,
+          seen: req.trainRecords.map((r) => r.index),
+        });
+        if (calls.length === 1) throw new Error("boom");
+        return [SPEC];
+      },
+    });
+    expect(calls.map((c) => [c.operator, c.variants, c.seen.length])).toEqual([
+      ["build", undefined, 10],
+      ["build", undefined, 20],
+      ["mutate", 1, 30],
+    ]);
+    expect(calls[2]!.seen).toEqual(stream.slice(0, 30).map((r) => r.index));
+    expect(res.predictions).toHaveLength(35);
+    expect(res.revisions.map((r) => [r.afterItems, r.returned, r.error])).toEqual([
+      [10, 0, "boom"],
+      [20, 1, undefined],
+      [30, 1, undefined],
+    ]);
+    expect(Object.keys(res.finalSpec.labels).sort()).toEqual([...LABELS].sort());
+  });
+
+  test("a failed executor call scores its item 0 without ending the stream; a fatal builder error ends it", async () => {
+    const res = await run({
+      stream: stream.slice(0, 12),
+      executor: async (prompt, o) => {
+        if (prompt.includes(`**Problem:**\n${stream[9]!.text}`) && prompt.includes("Case:"))
+          throw new Error("lane down");
+        return lookup(prompt, o);
+      },
+    });
+    expect(res.predictions).toHaveLength(12);
+    expect(res.predictions[9]).toMatchObject({ score: 0, parseOk: false, error: "lane down" });
+    expect(res.predictions[10]!.score).toBe(1);
+
+    await expect(
+      run({
+        builder: async () => {
+          throw Object.assign(new Error("no key"), { fatal: true });
+        },
+      }),
+    ).rejects.toThrow("no key");
+  });
+
+  test("cancelling returns the items scored so far", async () => {
+    const ctl = new AbortController();
+    const res = await run({
+      signal: ctl.signal,
+      onProgress: (p) => {
+        if (p.item && p.answered === 3) ctl.abort();
+      },
+    });
+    expect(res.predictions).toHaveLength(3);
+    expect(res.cancelled).toBe(true);
   });
 });

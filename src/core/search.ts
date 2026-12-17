@@ -30,7 +30,10 @@ import {
   type ItemScorer,
   type KgSpec,
   type LabeledRecord,
-  type LeviGraph,
+  type OnlinePrediction,
+  type OnlineProgress,
+  type OnlineResult,
+  type OnlineRevision,
   type RetrievalMode,
   type RetrievalScorer,
 } from "./types.js";
@@ -691,7 +694,13 @@ export async function runEvolutionarySearch(opts: SearchOptions): Promise<Evolut
   };
 }
 
-/** Appendix A.2: Prequential streaming online variant (revises every 10 items). */
+/**
+ * Appendix A.2: prequential streaming variant. Memory starts empty; each item is answered and scored
+ * before its label is revealed, the revealed example enters the graph at once, and the builder revises
+ * the specification every `onlineRevisionInterval` items. No population, archive or validation selection.
+ * A failed executor call scores its item 0 and a failed builder turn keeps the current specification,
+ * so one bad call does not lose the stream.
+ */
 export async function runOnlineStream(opts: {
   stream: readonly LabeledRecord[];
   closedLabels?: readonly string[];
@@ -701,13 +710,10 @@ export async function runOnlineStream(opts: {
   builder: BuilderFn;
   executor: ExecutorFn;
   scorer: ItemScorer;
-}): Promise<{
-  meanScore: number;
-  meanContextChars: number;
-  predictions: Array<{ index: number; predicted: string; score: number; contextChars: number }>;
-  finalGraph: LeviGraph;
-  finalSpec: KgSpec;
-}> {
+  /** Abort to stop the stream; the result covers the items scored so far. */
+  signal?: AbortSignal;
+  onProgress?: (p: OnlineProgress) => void;
+}): Promise<OnlineResult> {
   const cfg = resolveConfig(opts.config);
   let spec: KgSpec = { labels: {}, exemplars: [], rules: [] };
   const observed: LabeledRecord[] = [];
@@ -718,14 +724,19 @@ export async function runOnlineStream(opts: {
     split: "stream",
   });
   const history = new Map<number, ItemEval>();
-  const predictions: Array<{
-    index: number;
-    predicted: string;
-    score: number;
-    contextChars: number;
-  }> = [];
+  const predictions: OnlinePrediction[] = [];
+  const revisions: OnlineRevision[] = [];
+  const meanScore = () => R.sumBy(predictions, (p) => p.score) / Math.max(1, predictions.length);
+  const progress = (message: string, item?: OnlinePrediction) =>
+    opts.onProgress?.({
+      answered: predictions.length,
+      total: opts.stream.length,
+      meanScore: meanScore(),
+      message,
+      ...(item ? { item } : {}),
+    });
 
-  for (let i = 0; i < opts.stream.length; i++) {
+  for (let i = 0; i < opts.stream.length && !opts.signal?.aborted; i++) {
     const item = opts.stream[i]!;
     const rendered = retrieveAndRender(graph, item.text, {
       scorer: opts.retrievalScorer,
@@ -733,43 +744,64 @@ export async function runOnlineStream(opts: {
       goldLabels: normalizeLabelValue(item.label),
       labelFieldName: opts.labelFieldName,
     });
-    const raw = await callExecutorWithRetry(
-      opts.executor,
-      formatExecutorPrompt(rendered.context, item.text),
-      {
-        temperature: cfg.executorTemperature,
-        maxTokens: cfg.executorMaxTokens,
-        timeoutMs: cfg.executorTimeoutMs,
-        maxRetries: cfg.executorMaxRetries,
-      },
-    );
-    const parsed = parseExecutorOutput(raw);
-    const score = opts.scorer(parsed.finalAnswer, item.label);
-
-    predictions.push({
+    let raw: string | undefined;
+    let error: string | undefined;
+    try {
+      raw = await callExecutorWithRetry(
+        opts.executor,
+        formatExecutorPrompt(rendered.context, item.text),
+        {
+          temperature: cfg.executorTemperature,
+          maxTokens: cfg.executorMaxTokens,
+          timeoutMs: cfg.executorTimeoutMs,
+          maxRetries: cfg.executorMaxRetries,
+          signal: opts.signal,
+        },
+      );
+    } catch (e) {
+      if (opts.signal?.aborted) break;
+      error = e instanceof Error ? e.message : String(e);
+    }
+    const reply = raw === undefined ? undefined : parseExecutorOutput(raw);
+    const prediction: OnlinePrediction = {
       index: item.index,
-      predicted: parsed.finalAnswer,
-      score,
+      predicted: reply?.finalAnswer ?? "",
+      score: reply ? opts.scorer(reply.finalAnswer, item.label) : 0,
       contextChars: rendered.charCount,
-    });
+      parseOk: reply?.parseOk ?? false,
+      ...(error !== undefined ? { error } : {}),
+    };
+    predictions.push(prediction);
     history.set(item.index, {
-      score,
-      predicted: parsed.finalAnswer,
+      score: prediction.score,
+      predicted: prediction.predicted,
       contextChars: rendered.charCount,
       goldInContext: rendered.goldLabelInContext,
     });
 
+    // The label is revealed only now, after the item is scored.
     observed.push(item);
     graph = addOnlineExample(graph, item);
+    progress(`item ${i + 1}/${opts.stream.length} scored ${prediction.score}`, prediction);
 
-    if ((i + 1) % cfg.onlineRevisionInterval === 0 && i + 1 < opts.stream.length) {
+    const due = (i + 1) % cfg.onlineRevisionInterval === 0 && i + 1 < opts.stream.length;
+    if (!due || opts.signal?.aborted) continue;
+    // Until a revision lands there is no specification to mutate.
+    const operator = revisions.some((r) => r.returned > 0) ? "mutate" : "build";
+    progress(`builder ${operator} started after ${i + 1} items`);
+    const t0 = Date.now();
+    try {
       const [rev] = await opts.builder({
-        operator: observed.length === cfg.onlineRevisionInterval ? "build" : "mutate",
+        operator,
         parentSpec: spec,
         failurePack: buildFailurePack(observed, history, cfg),
+        // Only the first variant is applied, so ask for one.
+        ...(operator === "mutate" ? { variantCount: 1 } : {}),
         trainRecords: observed,
         closedLabels: opts.closedLabels,
+        signal: opts.signal,
       });
+      revisions.push({ afterItems: i + 1, operator, ms: Date.now() - t0, returned: rev ? 1 : 0 });
       if (rev) {
         spec = normalizeSpec(rev, { closedLabels: opts.closedLabels, config: cfg });
         graph = compileSpec(spec, observed, {
@@ -779,13 +811,30 @@ export async function runOnlineStream(opts: {
           split: "stream",
         });
       }
+      progress(
+        `builder ${operator} ${rev ? "revised the specification" : "returned nothing"} in ${Math.round((Date.now() - t0) / 1000)}s`,
+      );
+    } catch (e) {
+      if (opts.signal?.aborted) break;
+      if (typeof e === "object" && e !== null && "fatal" in e && e.fatal === true) throw e;
+      const message = e instanceof Error ? e.message : String(e);
+      revisions.push({
+        afterItems: i + 1,
+        operator,
+        ms: Date.now() - t0,
+        returned: 0,
+        error: message,
+      });
+      progress(`builder ${operator} failed: ${message}`);
     }
   }
 
   return {
-    meanScore: R.sumBy(predictions, (p) => p.score) / Math.max(1, predictions.length),
+    meanScore: meanScore(),
     meanContextChars: R.sumBy(predictions, (p) => p.contextChars) / Math.max(1, predictions.length),
     predictions,
+    revisions,
+    cancelled: predictions.length < opts.stream.length,
     finalGraph: graph,
     finalSpec: spec,
   };

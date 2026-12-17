@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- Added: `/hkg-online <config.json>` runs the paper's streaming variant (Appendix A.2): memory starts empty, each item is answered before its label is revealed, and the builder revises the graph every 10 items. `/hkg-stop` cancels it and keeps the scores so far.
+- Changed: the kernel's `runOnlineStream` takes `signal` and `onProgress`, asks the builder for one variant per revision, and no longer loses the stream to one failed executor call or builder turn.
+
 ## [0.1.1]
 
 - Fixed: `pi install` failed with `lefthook: not found` unless `lefthook` was on `PATH`, because a `prepare` script ran `lefthook install` on every install. Installing the package now runs no lifecycle scripts; contributors run `bun run hooks` once per clone.

@@ -169,7 +169,7 @@ export function createPiCliBuilder(pi: ExtensionAPI, o: PiCliBuilderOptions): Bu
       // pi.exec children inherit the environment of the process running this extension, not a login shell's.
       throw Object.assign(
         new Error(
-          `builder subprocess has no API key${o.builderModel ? ` for ${o.builderModel}` : ""} (${envNote}). Export the provider key in the environment of the process that runs /hkg-evolve, or store it once with pi's /login. stderr: ${res.stderr.slice(-1000)}`,
+          `builder subprocess has no API key${o.builderModel ? ` for ${o.builderModel}` : ""} (${envNote}). Export the provider key in the environment of the process that runs /hkg-evolve or /hkg-online, or store it once with pi's /login. stderr: ${res.stderr.slice(-1000)}`,
         ),
         { fatal: true },
       );

@@ -249,6 +249,41 @@ export interface BuilderTurn {
   error?: string;
 }
 
+export interface OnlinePrediction {
+  index: number;
+  predicted: string;
+  score: number;
+  contextChars: number;
+  /** A final_answer was recovered from the reply. */
+  parseOk: boolean;
+  /** The executor call failed after its retries; the item scores 0. */
+  error?: string;
+}
+
+/** A builder revision of the online stream, taken after `afterItems` items were scored. */
+export type OnlineRevision = BuilderTurn & { afterItems: number };
+
+/** Emitted after every scored item (with `item`) and around every builder revision. */
+export interface OnlineProgress {
+  answered: number;
+  total: number;
+  /** Prequential mean over the items answered so far. */
+  meanScore: number;
+  message: string;
+  item?: OnlinePrediction;
+}
+
+export interface OnlineResult {
+  meanScore: number;
+  meanContextChars: number;
+  predictions: OnlinePrediction[];
+  revisions: OnlineRevision[];
+  /** The signal stopped the stream before its last item; the scores cover the items answered. */
+  cancelled: boolean;
+  finalGraph: LeviGraph;
+  finalSpec: KgSpec;
+}
+
 export interface EvolutionDiagnostics {
   builder: { calls: number; proposed: number; duplicates: number; turns: BuilderTurn[] };
   /** unparsedSamples: the first few raw replies (truncated) from which no final_answer could be recovered. */
